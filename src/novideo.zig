@@ -1,7 +1,7 @@
 //! The picture a webcam's file shows while there's no video from it: from the recording's
 //! start to its first frame, while it was gone, and from when it went to the recording's end.
 //! "NO VIDEO" on a dark ground, as an NV12 frame for the webcam's encoder to make a keyframe of
-//! (webcam.makeNoVideo), so whatever decodes the webcam's frames decodes it too: a GPU's
+//! (video.makeNoVideo), so whatever decodes the webcam's frames decodes it too: a GPU's
 //! decoder may not take a stream another encoder made, with other parameter sets.
 
 /// Draws the picture at `width` x `height` (even, as 4:2:0 needs) into `frame`, NV12: the

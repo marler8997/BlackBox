@@ -2170,6 +2170,7 @@ test {
     _ = @import("maxstring.zig");
     _ = @import("mp4.zig");
     _ = @import("novideo.zig");
+    _ = @import("video.zig");
     _ = webcam;
 }
 

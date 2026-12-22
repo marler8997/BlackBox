@@ -2626,7 +2626,7 @@ const max_encoder_name = @typeInfo(@FieldType(TrackInfo.Video, "encoder_buf")).a
 /// The biggest "NO VIDEO" run a video track start has (see journal.VideoTrackStart): an
 /// encoder's keyframe of one flat picture is a few KB, its repeats a few bytes each. It bounds
 /// what a damaged start or checkpoint makes the compressor allocate. A webcam whose encoder
-/// makes a bigger one fails (see webcam.makeNoVideo).
+/// makes a bigger one fails (see video.makeNoVideo).
 pub const max_novideo = 1 << 20;
 
 /// A video track with its names and "NO VIDEO" picture allocated (unfilled) and nothing
