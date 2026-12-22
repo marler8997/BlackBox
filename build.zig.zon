@@ -24,6 +24,10 @@
             .url = "git+https://github.com/marler8997/appicon#200b5ebf5af839f8f25defb84d66c237a390120c",
             .hash = "appicon-0.0.1-Q2lBVpfeAAC0ZGXXo3XsXXV1sPnBVstU11_XZut5523K",
         },
+        .fxc = .{
+            .url = "git+https://github.com/marler8997/fxc-zig#9ed24e1dbfea5422f71c52d5173e613b18667ff0",
+            .hash = "fxc-0.0.0-Mfi-wsWbAACSH2dnA9CHoHhFtNfvLUAvpFl2xMMqLFTj",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

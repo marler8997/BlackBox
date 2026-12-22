@@ -4,6 +4,20 @@ pub fn build(b: *std.Build) void {
     const win32_mod = b.dependency("win32", .{}).module("win32");
     const wintrace_mod = b.dependency("wintrace", .{}).module("wintrace");
 
+    // Screen capture's BGRA-to-NV12 shader.
+    const nv12_cso = blk: {
+        const fxc = b.addRunArtifact(b.dependency("fxc", .{
+            .channel = "vs18-stable",
+            .sdk_version = "10.0.28000.6",
+            .lock_file = b.path("tools/fxc.lock"),
+        }).artifact("fxc"));
+        fxc.addArgs(&.{ "-T", "cs_5_0", "-O3", "-WX", "-Fo" });
+        const cso = fxc.addOutputFileArg("nv12.cso");
+        fxc.addFileArg(b.path("src/nv12.hlsl"));
+        break :blk cso;
+    };
+    b.step("shaders", "Compile the shaders into zig-out").dependOn(&b.addInstallFile(nv12_cso, "nv12.cso").step);
+
     // std patched with staticio: std.Io dispatch is static, so only reachable Io operations
     // are compiled in (see std_options.io_vtable in src/win32.zig).
     const patched_std = b.dependency("patch", .{
