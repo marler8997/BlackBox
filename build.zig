@@ -26,6 +26,14 @@ pub fn build(b: *std.Build) void {
         },
     }).module("std");
 
+    const dialog_mod = b.createModule(.{
+        .root_source_file = b.path("dialog/dialog.zig"),
+        .imports = &.{
+            .{ .name = "std", .module = patched_std },
+            .{ .name = "win32", .module = win32_mod },
+        },
+    });
+
     // The icon: a PNG drawn for each size (src/icon), packed into an .ico by appicon and
     // embedded as resource 1 (src/win32.rc).
     const ico = appicon.createWindowsIco(b, b.dependency("appicon", .{}), "blackbox.ico", &.{
@@ -52,6 +60,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .win32 = win32_mod,
             .wintrace = wintrace_mod,
+            .dialog = dialog_mod,
             .std = patched_std,
             .ico = ico,
         });
@@ -63,6 +72,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .win32 = win32_mod,
             .wintrace = wintrace_mod,
+            .dialog = dialog_mod,
             .std = patched_std,
             .ico = ico,
         });
@@ -94,6 +104,21 @@ pub fn build(b: *std.Build) void {
     cli_step.dependOn(arch.cli_run);
 
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = arch.gui.root_module })).step);
+    // Not dialog_mod: a test's root module needs a target, and the dialog draws the icon.
+    const dialog_test_mod = b.createModule(.{
+        .root_source_file = b.path("dialog/dialog.zig"),
+        .target = arch.target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "std", .module = patched_std },
+            .{ .name = "win32", .module = win32_mod },
+        },
+    });
+    dialog_test_mod.addWin32ResourceFile(.{
+        .file = b.path("src/win32.rc"),
+        .include_paths = &.{ico.dirname()},
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dialog_test_mod })).step);
     test_step.dependOn(&release_test.step);
     // Drift correction's scenarios: platform-independent, and heavy (minutes of audio through
     // the resampler), so optimized even in a debug build.
@@ -138,6 +163,7 @@ const Shared = struct {
     optimize: std.builtin.OptimizeMode,
     win32: *std.Build.Module,
     wintrace: *std.Build.Module,
+    dialog: *std.Build.Module,
     std: *std.Build.Module,
     ico: std.Build.LazyPath,
 };
@@ -166,6 +192,7 @@ fn addArch(b: *std.Build, cpu_arch: std.Target.Cpu.Arch, shared: Shared) Arch {
             .{ .name = "std", .module = shared.std },
             .{ .name = "win32", .module = shared.win32 },
             .{ .name = "wintrace", .module = shared.wintrace },
+            .{ .name = "dialog", .module = shared.dialog },
         },
     });
     gui_mod.addWin32ResourceFile(.{
@@ -230,6 +257,7 @@ fn addInstaller(b: *std.Build, comptime installer_arch: payload.Arch, archs: []c
             .{ .name = "std", .module = shared.std },
             .{ .name = "win32", .module = shared.win32 },
             .{ .name = "wintrace", .module = shared.wintrace },
+            .{ .name = "dialog", .module = shared.dialog },
         },
     });
     mod.addWin32ResourceFile(.{

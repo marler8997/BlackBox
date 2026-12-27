@@ -422,6 +422,13 @@ pub const Problem = union(enum) {
         }
     }
 
+    pub fn hresult(p: Problem) ?win32.HRESULT {
+        return switch (p) {
+            .call, .camera_call => |c| c.hr,
+            else => null,
+        };
+    }
+
     /// The camera was busy (another app has it) or blocked (privacy settings): not this
     /// program's trouble.
     pub fn unavailable(p: Problem) bool {
@@ -431,6 +438,64 @@ pub const Problem = union(enum) {
         };
     }
 };
+
+/// Problems as the error window shows them, each with what Windows says about it.
+pub const ProblemLog = struct {
+    fixed: std.Io.Writer,
+    /// The buffer is full: not everything fit.
+    cut_short: bool = false,
+
+    pub fn add(l: *ProblemLog, p: Problem) void {
+        if (l.cut_short) return;
+        write(&l.fixed, p) catch |err| switch (err) {
+            error.WriteFailed => l.cut_short = true,
+        };
+    }
+
+    fn write(w: *std.Io.Writer, p: Problem) error{WriteFailed}!void {
+        if (w.end != 0) try w.writeAll("\r\n\r\n");
+        try w.print("{f}", .{p});
+        const hr = p.hresult() orelse return;
+        var wide: [512:0]u16 = undefined;
+        const n = win32.FormatMessageW(.{ .FROM_SYSTEM = 1, .IGNORE_INSERTS = 1 }, null, @bitCast(hr), 0, &wide, wide.len, null);
+        if (n == 0) switch (win32.GetLastError()) {
+            .ERROR_MR_MID_NOT_FOUND => return,
+            else => |e| return w.print("\r\nWindows couldn't say what it means, error {d}", .{@backingInt(e)}),
+        };
+        const said = std.mem.trimEnd(u16, wide[0..n], win32.L("\r\n "));
+        try w.print("\r\n{f}", .{std.unicode.fmtUtf16Le(said)});
+    }
+};
+
+test ProblemLog {
+    var buf: [1024]u8 = undefined;
+    const known: Problem = .{ .call = .{ .what = "Looking for webcams", .hr = win32.E_ACCESSDENIED } };
+    // WASAPI's: Windows has no text for them.
+    const unknown: Problem = .{ .call = .{ .what = "Reading a webcam's name", .hr = win32.AUDCLNT_E_DEVICE_INVALIDATED } };
+    {
+        var l: ProblemLog = .{ .fixed = .fixed(&buf) };
+        l.add(unknown);
+        try std.testing.expectEqualStrings("Reading a webcam's name failed, error 0x88890004", l.fixed.buffered());
+    }
+    {
+        // What Windows says is in the user's language.
+        var l: ProblemLog = .{ .fixed = .fixed(&buf) };
+        l.add(known);
+        l.add(unknown);
+        const text = l.fixed.buffered();
+        const first = "Looking for webcams failed, error 0x80070005\r\n";
+        try std.testing.expect(std.mem.startsWith(u8, text, first));
+        try std.testing.expect(text[first.len] != '\r');
+        try std.testing.expect(!l.cut_short);
+        try std.testing.expect(std.mem.endsWith(u8, text, "\r\n\r\nReading a webcam's name failed, error 0x88890004"));
+    }
+    {
+        var l: ProblemLog = .{ .fixed = .fixed(&buf) };
+        for (0..100) |_| l.add(known);
+        try std.testing.expect(l.cut_short);
+        try std.testing.expectEqual(buf.len, l.fixed.end);
+    }
+}
 
 test "only a webcam's own errors say it's in use or blocked" {
     const Case = struct { hr: win32.HRESULT, webcam: []const u8, encoder: []const u8 };
@@ -457,7 +522,7 @@ test "only a webcam's own errors say it's in use or blocked" {
 const mf_e_video_recording_device_locked: win32.HRESULT = @bitCast(@as(u32, 0xC00D3EA3));
 
 /// Fails with the step (`what`) and its error, if it failed.
-fn check(p: *Problem, hr: win32.HRESULT, what: []const u8) error{Failed}!void {
+pub fn check(p: *Problem, hr: win32.HRESULT, what: []const u8) error{Failed}!void {
     if (!hr.failed) return;
     p.* = .{ .call = .{ .what = what, .hr = hr } };
     return error.Failed;
@@ -1029,9 +1094,8 @@ pub const Activates = struct {
     }
 };
 
-pub fn mfStartup() void {
-    const hr = win32.MFStartup(win32.MF_VERSION, win32.MFSTARTUP_FULL);
-    if (hr.failed) win32.panicHresult("MFStartup", hr);
+pub fn mfStartup(p: *Problem) error{Failed}!void {
+    try check(p, win32.MFStartup(win32.MF_VERSION, win32.MFSTARTUP_FULL), "Starting Media Foundation");
 }
 
 pub fn mfShutdown() void {

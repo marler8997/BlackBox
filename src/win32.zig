@@ -301,9 +301,10 @@ const Window = struct {
         applyCaptureExclusion(w.note_hwnd);
 
         {
-            const dark: win32.BOOL = 1;
-            const hr = win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, @sizeOf(win32.BOOL));
-            if (hr.failed) win32.panicHresult("DwmSetWindowAttribute(dark mode)", hr);
+            var p: dialog.Problem = undefined;
+            dialog.darkTitleBar(hwnd, &p) catch |err| switch (err) {
+                error.Failed => std.debug.panic("{f}", .{p}),
+            };
         }
         // Now, so the first frame has it, then on the timer.
         refreshDisk();
@@ -721,7 +722,7 @@ pub fn main() void {
     _ = win32.ShowWindow(hwnd, win32.SW_SHOWDEFAULT);
 
     // Be wary of changing this loop from the default. It isn't the only code that pumps this
-    // thread's messages: modal loops (MessageBox, window drag/resize) take over dispatching, so
+    // thread's messages: modal loops (dialog.show, window drag/resize) take over dispatching, so
     // anything added here is skipped while one runs. Handle things in the window procedure.
     while (true) {
         var msg: win32.MSG = undefined;
@@ -1287,23 +1288,26 @@ fn stopMeters(w: *Window) void {
     w.meters = null;
 }
 
+fn hideMenu(w: *Window) void {
+    if (w.menu_shown == null) return;
+    // Before releasing: WM_CAPTURECHANGED checks it.
+    w.menu_shown = null;
+    if (win32.GetCapture() == w.menu_hwnd) {
+        if (0 == win32.ReleaseCapture()) win32.panicWin32("ReleaseCapture", win32.GetLastError());
+    }
+    _ = win32.ShowWindow(w.menu_hwnd, win32.SW_HIDE);
+    _ = win32.ShowWindow(w.note_hwnd, win32.SW_HIDE);
+    w.note_shown = false;
+    // After hiding, so a slow device can't hold the menu on screen.
+    stopMeters(w);
+    w.frame_clock.setAnimating(bb.animating());
+}
+
 /// Shows, moves or hides the menu popup to match bb's open menu.
 fn syncMenu(w: *Window) void {
-    const menu = bb.openMenu() orelse {
-        if (w.menu_shown == null) return;
-        // Before releasing: WM_CAPTURECHANGED checks it, the menu is already closed.
-        w.menu_shown = null;
-        if (win32.GetCapture() == w.menu_hwnd) {
-            if (0 == win32.ReleaseCapture()) win32.panicWin32("ReleaseCapture", win32.GetLastError());
-        }
-        _ = win32.ShowWindow(w.menu_hwnd, win32.SW_HIDE);
-        _ = win32.ShowWindow(w.note_hwnd, win32.SW_HIDE);
-        w.note_shown = false;
-        // After hiding, so a slow device can't hold the menu on screen.
-        stopMeters(w);
-        w.frame_clock.setAnimating(bb.animating());
-        return;
-    };
+    const menu = bb.openMenu() orelse return hideMenu(w);
+    // A dialog is open: the menu would take the mouse from it.
+    if (0 == win32.IsWindowEnabled(w.hwnd)) return;
     if (w.menu_shown) |shown| if (std.meta.eql(shown, menu)) {
         // The same menu, but bb's mode can change it while it's open (closing ends: Force Quit
         // is Quit again, its note goes).
@@ -1401,32 +1405,72 @@ fn resizeEdge(w: *const Window, pt: win32.POINT) ?u32 {
     return null;
 }
 
-/// Asks the user bb's question (see bb.takeConfirm): yes or no, no by default. Returns
-/// whether it's yes.
 fn ask(w: *Window, c: bb.Confirm) bool {
-    var message_buf: [512]u8 = undefined;
-    const t = bb.confirmText(c, &message_buf);
-    var title_w: [256:0]u16 = undefined;
-    var message_w: [1024:0]u16 = undefined;
-    // WTF-8, as a source's name is (what Windows gave us, unpaired surrogates and all).
-    title_w[std.unicode.wtf8ToWtf16Le(&title_w, t.title) catch unreachable] = 0;
-    message_w[std.unicode.wtf8ToWtf16Le(&message_w, t.message) catch unreachable] = 0;
-    // The menu, if open, can't stay over the question.
+    var buf: [512]u8 = undefined;
+    const t = bb.confirmText(c, &buf);
+    var title: [64]u16 = undefined;
+    var message: [buf.len]u16 = undefined;
+    var yes_label: [16]u16 = undefined;
     _ = bb.closeMenu();
-    syncMenu(w);
-    // MB_ICONWARNING is 0x30: zigwin32 has its two bits as ICONHAND and ICONQUESTION.
-    // Kept out of captures as our other windows are: the box's window is had as it activates.
-    const hook = win32.SetWindowsHookExW(win32.WH_CBT, excludeBoxFromCapture, null, win32.GetCurrentThreadId()) orelse
-        win32.panicWin32("SetWindowsHookEx", win32.GetLastError());
-    const answer = win32.MessageBoxW(w.hwnd, &message_w, &title_w, .{ .YESNO = 1, .ICONHAND = 1, .ICONQUESTION = 1, .DEFBUTTON2 = 1 });
-    if (0 == win32.UnhookWindowsHookEx(hook)) win32.panicWin32("UnhookWindowsHookEx", win32.GetLastError());
-    return answer == .YES;
+    switch (showDialog(w, .{
+        .title = wtf16(&title, t.title),
+        .message = wtf16(&message, t.message),
+        .buttons = &.{
+            .{ .label = wtf16(&yes_label, t.yes_label), .style = .danger },
+            .{ .label = win32.L("Cancel"), .style = .normal },
+        },
+    })) {
+        .button => |i| return i == 0,
+        .dismissed => return false,
+        .close_when => unreachable,
+        .failed => |p| {
+            bb.recordingProblem(.init("Couldn't ask \"{s}\": {f}", .{ t.title, p }));
+            return false;
+        },
+    }
 }
 
-/// ask's hook while its box is up: the box, as it activates, gets applyCaptureExclusion.
-fn excludeBoxFromCapture(code: i32, wparam: win32.WPARAM, lparam: win32.LPARAM) callconv(.winapi) win32.LRESULT {
-    if (code == win32.HCBT_ACTIVATE) applyCaptureExclusion(@ptrFromInt(wparam));
-    return win32.CallNextHookEx(null, code, wparam, lparam);
+fn showError(w: *Window, title: []const u8, message: []const u8) void {
+    const peb = std.os.windows.peb();
+    var buf: [2048 + 256]u8 = undefined;
+    const details = std.fmt.bufPrint(&buf, "Black Box ({t}), Windows {d}.{d}.{d}\r\n\r\n{s}\r\n{s}", .{
+        builtin.cpu.arch, peb.OSMajorVersion, peb.OSMinorVersion, peb.OSBuildNumber, title, message,
+    }) catch |err| switch (err) {
+        error.NoSpaceLeft => dialog.ellipsize(&buf),
+    };
+    var title_wide: [64]u16 = undefined;
+    var message_wide: [buf.len]u16 = undefined;
+    var details_wide: [buf.len]u16 = undefined;
+    switch (showDialog(w, .{
+        .title = wtf16(&title_wide, title),
+        .message = wtf16(&message_wide, message),
+        .buttons = &.{
+            .{ .label = win32.L("Copy details"), .style = .normal, .text_to_copy = wtf16(&details_wide, details) },
+            .{ .label = win32.L("Close"), .style = .primary },
+        },
+    })) {
+        .button, .dismissed => {},
+        .close_when => unreachable,
+        .failed => |p| {
+            bb.recordingProblem(.init("{s}: {s} ({f})", .{ title, std.mem.sliceTo(message, '\r'), p }));
+            win32.invalidateHwnd(w.hwnd);
+        },
+    }
+}
+
+fn wtf16(buf: []u16, wtf8: []const u8) []const u16 {
+    if (wtf8.len > buf.len) std.debug.panic("{d} bytes don't fit in {d}: {s}", .{ wtf8.len, buf.len, wtf8 });
+    return buf[0 .. std.unicode.wtf8ToWtf16Le(buf, wtf8) catch |err| std.debug.panic("{t}: {s}", .{ err, wtf8 })];
+}
+
+/// Messages are still handled while it's open, so syncWindow can run again before it returns.
+fn showDialog(w: *Window, spec: dialog.Spec) dialog.Result {
+    hideMenu(w);
+    return dialog.show(.{
+        .window_title = win32.L("Black Box"),
+        .owner = w.hwnd,
+        .before_show = applyCaptureExclusion,
+    }, spec);
 }
 
 /// Applies bb's window state (quit, device lists, menu, captures, minimize, always on top,
@@ -1451,7 +1495,21 @@ fn syncWindow(w: *Window) void {
     if (bb.takeDeviceListRequest()) |kind| switch (kind) {
         .microphone => wasapi.listDevices(global.gpa, .microphone),
         .system_audio => wasapi.listDevices(global.gpa, .output),
-        .webcam => webcam.listDevices(global.gpa),
+        .webcam => {
+            var buf: [2048]u8 = undefined;
+            var problems: video.ProblemLog = .{ .fixed = .fixed(&buf) };
+            webcam.listDevices(global.gpa, &problems);
+            if (problems.fixed.end > 0) {
+                const some = bb.listedDevices().len > 0;
+                // Not a menu saying there are none.
+                if (!some) _ = bb.closeMenu();
+                showError(
+                    w,
+                    if (some) "Couldn't list all webcams" else "Couldn't list webcams",
+                    if (problems.cut_short) dialog.ellipsize(&buf) else problems.fixed.buffered(),
+                );
+            }
+        },
         .screen => unreachable, // no devices yet, see bb.SourceKind.hasDevice
     };
     syncMenu(w);
@@ -2170,7 +2228,7 @@ test {
     _ = @import("maxstring.zig");
     _ = @import("mp4.zig");
     _ = @import("novideo.zig");
-    _ = @import("video.zig");
+    _ = video;
     _ = webcam;
 }
 
@@ -2178,7 +2236,9 @@ const builtin = @import("builtin");
 const std = @import("std");
 const win32 = @import("win32").everything;
 const wintrace = @import("wintrace");
+const dialog = @import("dialog");
 const bb = @import("bb.zig");
+const video = @import("video.zig");
 const wasapi = @import("wasapi.zig");
 const webcam = @import("webcam.zig");
 const record = @import("record.zig");

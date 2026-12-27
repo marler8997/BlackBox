@@ -215,24 +215,22 @@ fn install(dir: *const Path, self: *const Path, uninstaller: *const Path) void {
     writeShortcut(dir, &exe);
     writeUninstallKey(dir, &exe, uninstaller, result.bytes);
 
-    var dir_buf: [path_utf8_len]u8 = undefined;
-    const lines: []const dialog.Line = &.{.{ .text = utf8(&dir_buf, dir), .muted = true }};
     const title = switch (result.outcome) {
-        .installed => "Black Box is installed",
-        .updated => "Black Box is updated",
-        .already_installed => "Black Box is already installed",
+        .installed => win32.L("Black Box is installed"),
+        .updated => win32.L("Black Box is updated"),
+        .already_installed => win32.L("Black Box is already installed"),
     };
     // Running only when it was already installed: an update waits for it to quit.
     if (blackBoxRunning()) {
-        _ = dialog.show(.{ .title = title, .lines = lines, .buttons = &.{.{ .label = "Close", .style = .primary }} });
+        _ = showDialog(.{ .title = title, .muted_message = dir.slice(), .buttons = &.{.{ .label = win32.L("Close"), .style = .primary }} });
         return;
     }
-    switch (dialog.show(.{ .title = title, .lines = lines, .buttons = &.{
-        .{ .label = "Start Black Box", .style = .primary },
-        .{ .label = "Close", .style = .normal },
+    switch (showDialog(.{ .title = title, .muted_message = dir.slice(), .buttons = &.{
+        .{ .label = win32.L("Start Black Box"), .style = .primary },
+        .{ .label = win32.L("Close"), .style = .normal },
     } })) {
         .button => |i| if (i == 0) launch(&exe, null),
-        .dismissed, .waited => {},
+        .dismissed, .close_when, .failed => {},
     }
 }
 
@@ -279,18 +277,18 @@ fn uninstall(dir: *const Path, self: *const Path) void {
         return;
     }
     claimMutex();
-    var rec_buf: [path_utf8_len]u8 = undefined;
-    const rec = utf8(&rec_buf, &dir.join("rec"));
-    switch (dialog.show(.{
-        .title = "Uninstall Black Box?",
-        .lines = &.{ .{ .text = "Your recordings stay, in" }, .{ .text = rec, .muted = true } },
+    const rec = dir.join("rec");
+    switch (showDialog(.{
+        .title = win32.L("Uninstall Black Box?"),
+        .message = win32.L("Your recordings stay, in"),
+        .muted_message = rec.slice(),
         .buttons = &.{
-            .{ .label = "Uninstall", .style = .danger },
-            .{ .label = "Cancel", .style = .normal },
+            .{ .label = win32.L("Uninstall"), .style = .danger },
+            .{ .label = win32.L("Cancel"), .style = .normal },
         },
     })) {
         .button => |i| if (i != 0) return,
-        .dismissed, .waited => return,
+        .dismissed, .close_when, .failed => return,
     }
     waitForBlackBoxToQuit("uninstall it");
 
@@ -310,10 +308,11 @@ fn uninstall(dir: *const Path, self: *const Path) void {
         .NO_ERROR, .ERROR_FILE_NOT_FOUND => {},
         else => |e| dialogExit("Couldn't remove Black Box from the installed apps: {f}", .{e}),
     }
-    _ = dialog.show(.{
-        .title = "Black Box is uninstalled",
-        .lines = &.{ .{ .text = "Your recordings are still in" }, .{ .text = rec, .muted = true } },
-        .buttons = &.{.{ .label = "Close", .style = .primary }},
+    _ = showDialog(.{
+        .title = win32.L("Black Box is uninstalled"),
+        .message = win32.L("Your recordings are still in"),
+        .muted_message = rec.slice(),
+        .buttons = &.{.{ .label = win32.L("Close"), .style = .primary }},
     });
 }
 
@@ -347,17 +346,15 @@ fn blackBoxRunning() bool {
 
 fn waitForBlackBoxToQuit(comptime to: []const u8) void {
     if (!blackBoxRunning()) return;
-    switch (dialog.show(.{
-        .title = "Black Box is running",
-        .lines = &.{
-            .{ .text = "Quit it to " ++ to ++ "." },
-            .{ .text = "If it's recording, stop the recording first. Black Box closes once the recording's files are finished.", .muted = true },
-        },
-        .buttons = &.{.{ .label = "Cancel", .style = .normal }},
-        .wait_for = blackBoxQuit,
+    switch (showDialog(.{
+        .title = win32.L("Black Box is running"),
+        .message = win32.L("Quit it to " ++ to ++ "."),
+        .muted_message = win32.L("If it's recording, stop the recording first. Black Box closes once the recording's files are finished."),
+        .buttons = &.{.{ .label = win32.L("Cancel"), .style = .normal }},
+        .close_when = blackBoxQuit,
     })) {
-        .waited => {},
-        .button, .dismissed => win32.ExitProcess(1),
+        .close_when => {},
+        .button, .dismissed, .failed => win32.ExitProcess(1),
     }
 }
 
@@ -767,25 +764,25 @@ fn selfPath() Path {
     return p;
 }
 
-/// A Path as WTF-8: at most 3 bytes for each UTF-16 unit.
-const path_utf8_len = 3 * win32.MAX_PATH;
-
-fn utf8(buf: *[path_utf8_len]u8, path: *const Path) []const u8 {
-    return std.fmt.bufPrint(buf, "{f}", .{path.fmt()}) catch unreachable;
+fn showDialog(spec: dialog.Spec) dialog.Result {
+    const result = dialog.show(.{ .window_title = win32.L("Black Box Installer") }, spec);
+    if (result == .failed) std.debug.panic("couldn't show \"{f}\" ({f}): {f}", .{
+        std.unicode.fmtUtf16Le(spec.title), std.unicode.fmtUtf16Le(spec.message), result.failed,
+    });
+    return result;
 }
 
 fn dialogExit(comptime fmt: []const u8, args: anytype) noreturn {
-    // dialog.drawText's limit.
     var buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    // Too long, it's cut short, at a whole character (WTF-8: an argument may be).
-    w.print(fmt, args) catch {};
-    var text = w.buffered();
-    while (!std.unicode.wtf8ValidateSlice(text)) text = text[0 .. text.len - 1];
-    _ = dialog.show(.{
-        .title = "Black Box Installer failed",
-        .lines = &.{.{ .text = text }},
-        .buttons = &.{.{ .label = "Close", .style = .primary }},
+    const message = std.fmt.bufPrint(&buf, fmt, args) catch |err| switch (err) {
+        error.NoSpaceLeft => dialog.ellipsize(&buf),
+    };
+    var wide: [buf.len]u16 = undefined;
+    const wide_len = std.unicode.wtf8ToWtf16Le(&wide, message) catch |err| std.debug.panic("{t}: {s}", .{ err, message });
+    _ = showDialog(.{
+        .title = win32.L("Black Box Installer failed"),
+        .message = wide[0..wide_len],
+        .buttons = &.{.{ .label = win32.L("Close"), .style = .primary }},
     });
     win32.ExitProcess(1);
 }
@@ -793,5 +790,5 @@ fn dialogExit(comptime fmt: []const u8, args: anytype) noreturn {
 const std = @import("std");
 const win32 = @import("win32").everything;
 const wintrace = @import("wintrace");
+const dialog = @import("dialog");
 const payload = @import("payload.zig");
-const dialog = @import("dialog.zig");

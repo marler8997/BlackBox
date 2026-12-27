@@ -119,7 +119,15 @@ fn webcams(io: std.Io) !u8 {
     defer win32.CoUninitialize();
     var buf: [1024]u8 = undefined;
     var file_writer = std.Io.File.stdout().writerStreaming(io, &buf);
-    webcam.probe(&file_writer.interface) catch return file_writer.err.?;
+    var p: video.Problem = undefined;
+    webcam.probe(&file_writer.interface, &p) catch |err| switch (err) {
+        error.WriteFailed => return file_writer.err.?,
+        error.Failed => {
+            file_writer.interface.flush() catch return file_writer.err.?;
+            try print(io, .stderr(), "blackbox webcams: {f}\n", .{p});
+            return 1;
+        },
+    };
     file_writer.interface.flush() catch return file_writer.err.?;
     return 0;
 }
@@ -138,5 +146,6 @@ const native_os = builtin.os.tag;
 const std = @import("std");
 const wintrace = @import("wintrace");
 const record = if (native_os == .windows) @import("record.zig") else struct {};
+const video = if (native_os == .windows) @import("video.zig") else struct {};
 const webcam = if (native_os == .windows) @import("webcam.zig") else struct {};
 const win32 = @import("win32").everything;

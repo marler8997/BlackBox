@@ -984,12 +984,13 @@ pub fn takeConfirm() ?Confirm {
 
 /// The question's words: a title, and what happens on yes. `buf` holds the message when it
 /// names a source.
-pub fn confirmText(c: Confirm, buf: []u8) struct { title: []const u8, message: []const u8 } {
+pub fn confirmText(c: Confirm, buf: []u8) struct { title: []const u8, message: []const u8, yes_label: []const u8 } {
     return switch (c) {
         .remove => |id| .{
             .title = "Remove this track while recording?",
             .message = if (findSource(id)) |src| std.fmt.bufPrint(buf, "{s} stops being recorded now. Added back, it carries on in the same file.", .{src.name()}) catch
                 "It stops being recorded now. Added back, it carries on in the same file." else "It's already gone.",
+            .yes_label = "Remove",
         },
     };
 }

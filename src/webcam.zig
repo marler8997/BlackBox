@@ -8,45 +8,89 @@
 
 /// Lists the webcams for the devices menu, with bb.addDevice. Their ids are their symbolic
 /// links, for Capture.create.
-pub fn listDevices(gpa: std.mem.Allocator) void {
-    video.mfStartup();
+pub fn listDevices(gpa: std.mem.Allocator, problems: *video.ProblemLog) void {
+    var p: video.Problem = undefined;
+    video.mfStartup(&p) catch |err| switch (err) {
+        error.Failed => return problems.add(p),
+    };
     defer video.mfShutdown();
-    var devices: video.Activates = enumDevices();
+    var devices: video.Activates = enumDevices(&p) catch |err| switch (err) {
+        error.Failed => return problems.add(p),
+    };
     defer devices.deinit();
-    for (devices.items) |activate| {
-        const attrs = &activate.IMFAttributes;
-        bb.addDevice(.{
-            .name = allocAttrString(gpa, attrs, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME),
-            .id = allocAttrString(gpa, attrs, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK),
-            .format = null,
-        });
+    addDevices(gpa, devices.items, problems);
+}
+
+fn addDevices(gpa: std.mem.Allocator, activates: []const *win32.IMFActivate, problems: *video.ProblemLog) void {
+    for (activates) |activate| {
+        var p: video.Problem = undefined;
+        const device = readDevice(gpa, &activate.IMFAttributes, &p) catch |err| switch (err) {
+            error.Failed => {
+                problems.add(p);
+                continue;
+            },
+        };
+        bb.addDevice(device);
     }
+}
+
+test "webcams that can't be read are reported, and the others are listed" {
+    const gpa = std.testing.allocator;
+    bb.init(gpa);
+    defer bb.deinit();
+    var attrs: [3]*win32.IMFAttributes = undefined;
+    for (&attrs) |*a| {
+        const hr = win32.MFCreateAttributes(@ptrCast(a), 2);
+        if (hr.failed) win32.panicHresult("MFCreateAttributes", hr);
+    }
+    defer for (attrs) |a| {
+        _ = a.IUnknown.Release();
+    };
+    for ([_]struct { usize, *const win32.Guid, [:0]const u16 }{
+        .{ 1, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, win32.L("Front Camera") },
+        .{ 1, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, win32.L("front") },
+        .{ 2, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, win32.L("Broken Camera") },
+    }) |set| {
+        const hr = attrs[set[0]].SetString(set[1], set[2]);
+        if (hr.failed) win32.panicHresult("IMFAttributes.SetString", hr);
+    }
+
+    var buf: [1024]u8 = undefined;
+    var problems: video.ProblemLog = .{ .fixed = .fixed(&buf) };
+    // IMFActivate starts with IMFAttributes, the only part of it that's used.
+    addDevices(gpa, @ptrCast(&attrs), &problems);
+    try std.testing.expectEqual(1, bb.listedDevices().len);
+    try std.testing.expectEqualStrings("Front Camera", bb.listedDevices()[0].name);
+    try std.testing.expectEqualStrings("front", bb.listedDevices()[0].id);
+    try std.testing.expect(std.mem.startsWith(u8, problems.fixed.buffered(), "Reading a webcam's name failed, error 0xC00D36E6"));
+    try std.testing.expect(std.mem.find(u8, problems.fixed.buffered(), "\r\n\r\nReading a webcam's id failed, error 0xC00D36E6") != null);
+}
+
+/// The caller owns its strings.
+fn readDevice(gpa: std.mem.Allocator, attrs: *win32.IMFAttributes, p: *video.Problem) error{Failed}!bb.Device {
+    const name = try allocAttrString(gpa, attrs, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, p, "Reading a webcam's name");
+    errdefer gpa.free(name);
+    const id = try allocAttrString(gpa, attrs, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, p, "Reading a webcam's id");
+    return .{ .name = name, .id = id, .format = null };
 }
 
 /// The webcams, as Media Foundation lists them.
-fn enumDevices() video.Activates {
+fn enumDevices(p: *video.Problem) error{Failed}!video.Activates {
+    const what = "Looking for webcams";
     var attrs: ?*win32.IMFAttributes = null;
-    {
-        const hr = win32.MFCreateAttributes(&attrs, 1);
-        if (hr.failed) win32.panicHresult("MFCreateAttributes", hr);
-    }
+    try video.check(p, win32.MFCreateAttributes(&attrs, 1), what);
     defer _ = attrs.?.IUnknown.Release();
-    {
-        const hr = attrs.?.SetGUID(&win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
-        if (hr.failed) win32.panicHresult("IMFAttributes.SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE)", hr);
-    }
+    try video.check(p, attrs.?.SetGUID(&win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID), what);
     var array: ?[*]*win32.IMFActivate = null;
     var count: u32 = 0;
-    const hr = win32.MFEnumDeviceSources(attrs, @ptrCast(&array), &count);
-    if (hr.failed) win32.panicHresult("MFEnumDeviceSources", hr);
+    try video.check(p, win32.MFEnumDeviceSources(attrs, @ptrCast(&array), &count), what);
     return .{ .items = if (array) |a| a[0..count] else &.{} };
 }
 
-fn allocAttrString(gpa: std.mem.Allocator, attrs: *win32.IMFAttributes, key: *const win32.Guid) []const u8 {
+fn allocAttrString(gpa: std.mem.Allocator, attrs: *win32.IMFAttributes, key: *const win32.Guid, p: *video.Problem, what: []const u8) error{Failed}![]const u8 {
     var wide: ?[*:0]u16 = null;
     var len: u32 = 0;
-    const hr = attrs.GetAllocatedString(key, &wide, &len);
-    if (hr.failed) win32.panicHresult("IMFAttributes.GetAllocatedString", hr);
+    try video.check(p, attrs.GetAllocatedString(key, &wide, &len), what);
     defer win32.CoTaskMemFree(wide);
     return std.unicode.wtf16LeToWtf8Alloc(gpa, wide.?[0..len]) catch @panic("out of memory");
 }
@@ -318,9 +362,11 @@ fn run(c: *Capture) void {
     const mmcss = win32.AvSetMmThreadCharacteristicsW(win32.L("Capture"), &task_index) orelse
         return c.fail(.{ .mmcss = @intFromEnum(win32.GetLastError()) });
     defer if (0 == win32.AvRevertMmThreadCharacteristics(mmcss)) win32.panicWin32("AvRevertMmThreadCharacteristics", win32.GetLastError());
-    video.mfStartup();
-    defer video.mfShutdown();
     var p: video.Problem = undefined;
+    video.mfStartup(&p) catch |err| switch (err) {
+        error.Failed => return c.fail(p),
+    };
+    defer video.mfShutdown();
     capture(c, &p) catch |e| switch (e) {
         error.Failed => c.fail(p),
     };
@@ -567,11 +613,11 @@ const RecorderSink = struct {
 /// Writes what Media Foundation offers for recording webcams: each video capture device and
 /// the formats it delivers natively, then the H.264 encoders. For `blackbox webcams`. COM must
 /// be initialized on the thread (multithreaded).
-pub fn probe(w: *std.Io.Writer) error{WriteFailed}!void {
-    video.mfStartup();
+pub fn probe(w: *std.Io.Writer, p: *video.Problem) error{ WriteFailed, Failed }!void {
+    try video.mfStartup(p);
     defer video.mfShutdown();
 
-    var devices: video.Activates = enumDevices();
+    var devices: video.Activates = try enumDevices(p);
     defer devices.deinit();
     try w.print("{d} webcam{s}\n", .{ devices.items.len, if (devices.items.len == 1) "" else "s" });
     for (devices.items, 0..) |activate, i| {
@@ -939,11 +985,12 @@ test "a webcam's capture starts, and stops at once" {
     if (win32.MFStartup(win32.MF_VERSION, win32.MFSTARTUP_FULL).failed) return error.SkipZigTest;
     defer video.mfShutdown();
     // The first webcam, if there is one.
-    var devices: video.Activates = enumDevices();
+    var p: video.Problem = undefined;
+    var devices: video.Activates = try enumDevices(&p);
     defer devices.deinit();
     if (devices.items.len == 0) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    const id = allocAttrString(gpa, &devices.items[0].IMFAttributes, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);
+    const id = try allocAttrString(gpa, &devices.items[0].IMFAttributes, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &p, "Reading a webcam's id");
     defer gpa.free(id);
     // Somewhere for its status messages.
     const hwnd = win32.CreateWindowExW(.{}, win32.L("Message"), null, .{}, 0, 0, 0, 0, win32.HWND_MESSAGE, null, null, null) orelse

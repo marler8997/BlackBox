@@ -29,5 +29,5 @@
             .hash = "fxc-0.0.0-Mfi-wsWbAACSH2dnA9CHoHhFtNfvLUAvpFl2xMMqLFTj",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src" },
+    .paths = .{ "build.zig", "build.zig.zon", "dialog", "src" },
 }
