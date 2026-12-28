@@ -226,6 +226,11 @@ const Window = struct {
     main_target: ?Target = null,
     menu_target: ?Target = null,
     note_target: ?Target = null,
+    has_drawn: bool = false,
+    /// Since drawing last worked, see drawingFailed.
+    drawing_failed: ?struct { which: Which, since_qpc: u64, problem: dialog.Problem, told: bool } = null,
+    /// The one on top, if any are open.
+    dialog_hwnd: ?win32.HWND = null,
     text_formats: ?TextFormats = null,
     tracking_mouse: bool = false,
     /// The menu menu_hwnd is showing, see syncMenu.
@@ -330,11 +335,34 @@ const Window = struct {
         if (w.icon_big) |i| destroyIcon(i);
         if (w.icon_small) |i| destroyIcon(i);
         if (w.text_formats) |*t| t.deinit();
-        if (w.menu_target) |*t| t.deinit();
-        if (w.note_target) |*t| t.deinit();
-        if (w.main_target) |*t| t.deinit();
-        if (w.gpu) |*g| g.deinit();
+        w.releaseGpu();
         global.window = null;
+    }
+
+    const Which = enum { main, menu, note };
+
+    fn hwndOf(w: *const Window, which: Which) win32.HWND {
+        return switch (which) {
+            .main => w.hwnd,
+            .menu => w.menu_hwnd,
+            .note => w.note_hwnd,
+        };
+    }
+
+    fn invalidateAll(w: *const Window) void {
+        for ([_]win32.HWND{ w.hwnd, w.menu_hwnd, w.note_hwnd }) |hwnd| win32.invalidateHwnd(hwnd);
+    }
+
+    /// Every window's target belongs to the device.
+    fn releaseGpu(w: *Window) void {
+        for ([_]*?Target{ &w.main_target, &w.menu_target, &w.note_target }) |slot| if (slot.*) |*t| {
+            t.deinit();
+            slot.* = null;
+        };
+        if (w.gpu) |*g| {
+            g.deinit();
+            w.gpu = null;
+        }
     }
 
     /// Created on first use, and again when the DPI changes.
@@ -382,6 +410,8 @@ const disk_refresh_ms = 1000;
 
 /// Posted by the FrameClock thread on each vertical blank while bb is animating.
 const frame_msg = win32.WM_APP + 2;
+/// Drawing has failed for a while, see drawingFailed.
+const drawing_failed_msg = win32.WM_APP + 5;
 
 /// Paces animation to the display: while bb is animating, a thread waits for each vertical
 /// blank of the monitor the window is on and posts frame_msg, whose handler paints right away.
@@ -471,32 +501,41 @@ const VBlank = struct {
     }
 
     fn wait(v: *VBlank, hwnd: win32.HWND) void {
-        const monitor = win32.MonitorFromWindow(hwnd, win32.MONITOR_DEFAULTTONEAREST) orelse
-            win32.panicWin32("MonitorFromWindow", win32.GetLastError());
+        v.waitVBlank(hwnd) catch |err| switch (err) {
+            // Nothing's lost but smoothness: this frame waits about as long as one lasts, and
+            // the next starts over.
+            error.Failed => {
+                v.deinit();
+                v.* = .{};
+                win32.Sleep(16);
+            },
+        };
+    }
+
+    fn waitVBlank(v: *VBlank, hwnd: win32.HWND) error{Failed}!void {
+        const monitor = win32.MonitorFromWindow(hwnd, win32.MONITOR_DEFAULTTONEAREST) orelse return error.Failed;
         // Not current once monitors or adapters change.
         const current = if (v.factory) |f| f.IsCurrent() != 0 else false;
-        if (!current or monitor != v.monitor) v.findOutput(monitor);
+        if (!current or monitor != v.monitor) try v.findOutput(monitor);
         if (v.output) |output| {
-            const hr = output.WaitForVBlank();
-            if (hr.failed) win32.panicHresult("IDXGIOutput.WaitForVBlank", hr);
+            if (output.WaitForVBlank().failed) return error.Failed;
         } else {
             // While the display configuration changes, MonitorFromWindow can return a monitor
             // DXGI doesn't show yet, even from a new factory. Pace this frame by the compositor
             // and look again next frame.
-            const hr = win32.DwmFlush();
-            if (hr.failed) win32.panicHresult("DwmFlush", hr);
+            if (win32.DwmFlush().failed) return error.Failed;
         }
     }
 
     /// Any adapter's: a monitor can be on one we don't render with. Leaves `output` null if no
     /// output shows `monitor`, even after a new factory.
-    fn findOutput(v: *VBlank, monitor: win32.HMONITOR) void {
+    fn findOutput(v: *VBlank, monitor: win32.HMONITOR) error{Failed}!void {
         if (v.output) |o| _ = o.IUnknown.Release();
         v.output = null;
         v.monitor = null;
         // A factory can still be current while its outputs predate a display change.
         if (v.factory) |f| {
-            if (f.IsCurrent() != 0) if (searchOutputs(f, monitor)) |output| {
+            if (f.IsCurrent() != 0) if (try searchOutputs(f, monitor)) |output| {
                 v.output = output;
                 v.monitor = monitor;
                 return;
@@ -505,23 +544,20 @@ const VBlank = struct {
             v.factory = null;
         }
         var factory: *win32.IDXGIFactory1 = undefined;
-        {
-            const hr = win32.CreateDXGIFactory1(win32.IID_IDXGIFactory1, @ptrCast(&factory));
-            if (hr.failed) win32.panicHresult("CreateDXGIFactory1", hr);
-        }
+        if (win32.CreateDXGIFactory1(win32.IID_IDXGIFactory1, @ptrCast(&factory)).failed) return error.Failed;
         v.factory = factory;
-        v.output = searchOutputs(factory, monitor) orelse return;
+        v.output = try searchOutputs(factory, monitor) orelse return;
         v.monitor = monitor;
     }
 
-    fn searchOutputs(factory: *win32.IDXGIFactory1, monitor: win32.HMONITOR) ?*win32.IDXGIOutput {
+    fn searchOutputs(factory: *win32.IDXGIFactory1, monitor: win32.HMONITOR) error{Failed}!?*win32.IDXGIOutput {
         var adapter_index: u32 = 0;
         while (true) : (adapter_index += 1) {
             var adapter: *win32.IDXGIAdapter1 = undefined;
             {
                 const hr = factory.EnumAdapters1(adapter_index, &adapter);
                 if (hr == win32.DXGI_ERROR_NOT_FOUND) break;
-                if (hr.failed) win32.panicHresult("IDXGIFactory1.EnumAdapters1", hr);
+                if (hr.failed) return error.Failed;
             }
             defer _ = adapter.IUnknown.Release();
             var output_index: u32 = 0;
@@ -530,13 +566,11 @@ const VBlank = struct {
                 {
                     const hr = adapter.IDXGIAdapter.EnumOutputs(output_index, &output);
                     if (hr == win32.DXGI_ERROR_NOT_FOUND) break;
-                    if (hr.failed) win32.panicHresult("IDXGIAdapter.EnumOutputs", hr);
+                    if (hr.failed) return error.Failed;
                 }
+                errdefer _ = output.IUnknown.Release();
                 var desc: win32.DXGI_OUTPUT_DESC = undefined;
-                {
-                    const hr = output.GetDesc(&desc);
-                    if (hr.failed) win32.panicHresult("IDXGIOutput.GetDesc", hr);
-                }
+                if (output.GetDesc(&desc).failed) return error.Failed;
                 if (desc.Monitor == monitor) return output;
                 _ = output.IUnknown.Release();
             }
@@ -768,7 +802,11 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
                 disk_timer_id => {
                     refreshDisk();
                     if (bb.isClosing()) measureFinishing(w) else w.finishing_measured = null;
-                    win32.invalidateHwnd(hwnd);
+                    // A menu that closed won't be drawn again to find out, but the main window is.
+                    if (w.drawing_failed) |*f| if (0 == win32.IsWindowVisible(w.hwndOf(f.which))) {
+                        f.which = .main;
+                    };
+                    w.invalidateAll();
                 },
                 removing_timer_id => removingTick(w),
                 else => unreachable,
@@ -777,6 +815,9 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
         },
         frame_msg => {
             w.frame_clock.onFrame();
+            // Each try makes a new device, which takes about a tenth of a second: as often as the
+            // levels move, there'd be no time left for input.
+            if (w.drawing_failed != null) return 0;
             // Only when it would look different: the levels move a column at a time, about
             // ten times a second, not at the display's rate. Now, not whenever WM_PAINT's turn
             // comes (it's the lowest priority message).
@@ -788,6 +829,19 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
                 win32.invalidateHwnd(w.menu_hwnd);
                 if (0 == win32.UpdateWindow(w.menu_hwnd)) win32.panicWin32("UpdateWindow(menu)", win32.GetLastError());
             }
+            return 0;
+        },
+        drawing_failed_msg => {
+            const f = w.drawing_failed orelse return 0;
+            _ = bb.closeMenu();
+            var buf: [512]u8 = undefined;
+            showError(w, "Couldn't draw the window", std.fmt.bufPrint(
+                &buf,
+                "{f}\r\n\r\nBlack Box keeps trying. If it's recording, it still is: closing it from the taskbar stops and finishes the recording.",
+                .{f.problem},
+            ) catch |err| switch (err) {
+                error.NoSpaceLeft => dialog.ellipsize(&buf),
+            }, "");
             return 0;
         },
         wasapi.status_msg => {
@@ -812,18 +866,19 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
         record.failed_msg => {
             // Alive: it posts finished_msg (after this) before it's destroyed.
             const r: *record.Recording = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            // One being finished has its problems shown together, once it is.
+            if (r != w.recording) return 0;
             const f = r.failure(wparam);
             // As much as fits where it's shown.
             const message: bb.Message = .init("{f}", .{f.problem});
-            if (f.id != 0) {
-                bb.setSourceRecordError(f.id, message);
-            } else if (f.stops and r == w.recording) {
-                // The recording being made can't go on: it stops.
-                bb.recordingFailed(message);
-            } else {
-                // A problem that stops nothing, or from a recording being finished.
-                bb.setProblem(message);
-            }
+            const shown = if (f.id != 0) bb.setSourceRecordError(f.id, message) else blk: {
+                // If it stops, the recording can't go on.
+                if (f.stops) bb.recordingFailed(message) else bb.setProblem(message);
+                break :blk true;
+            };
+            if (shown) {
+                r.setShown(wparam);
+            } else if (RecordingProblems.take(r)) |problems| problems.showAndFree(w);
             syncWindow(w);
             return 0;
         },
@@ -831,9 +886,16 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
             const r: *record.Recording = @ptrFromInt(@as(usize, @bitCast(lparam)));
             for (w.finishing.items, 0..) |f, i| if (f == r) {
                 _ = w.finishing.swapRemove(i);
+                const problems: ?RecordingProblems = .take(r);
+                // First, or its folder would stay locked: recovering it couldn't be tried while
+                // the window's open.
                 r.destroy(checkRecordingLeaks);
-                // Quitting waited for this (see Window.quit).
-                if (bb.isClosing() and w.finishing.items.len == 0) win32.PostQuitMessage(0);
+                if (problems) |some| {
+                    some.showAndFree(w);
+                } else if (bb.isClosing() and w.finishing.items.len == 0) {
+                    // Quitting waited for this (see Window.quit).
+                    win32.PostQuitMessage(0);
+                }
                 return 0;
             };
             unreachable;
@@ -888,8 +950,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
         },
         win32.WM_SETCURSOR => {
             if (win32.loword(lparam) != win32.HTCLIENT) return win32.DefWindowProcW(hwnd, msg, wparam, lparam);
-            var pt: win32.POINT = undefined;
-            if (0 == win32.GetCursorPos(&pt)) win32.panicWin32("GetCursorPos", win32.GetLastError());
+            // Not GetCursorPos: it fails while the lock screen or an admin prompt is up.
+            var pt = win32.pointFromLparam(win32.GetMessagePos());
             if (0 == win32.ScreenToClient(hwnd, &pt)) win32.panicWin32("ScreenToClient", win32.GetLastError());
             const cursor: [*:0]align(1) const u16 = if (resizeEdge(w, pt)) |edge| switch (edge) {
                 win32.HTLEFT, win32.HTRIGHT => win32.IDC_SIZEWE,
@@ -1424,28 +1486,58 @@ fn ask(w: *Window, c: bb.Confirm) bool {
         .dismissed => return false,
         .close_when => unreachable,
         .failed => |p| {
-            bb.setProblem(.init("Couldn't ask \"{s}\": {f}", .{ t.title, p }));
+            bb.setProblem(.init("{f}, so couldn't ask \"{s}\"", .{ p, t.title }));
             return false;
         },
     }
 }
 
-fn showError(w: *Window, title: []const u8, message: []const u8) void {
+/// What the user hasn't been shown yet. Apart from the recording, which may be gone by the time
+/// the window closes.
+const RecordingProblems = struct {
+    text: []u8,
+    folder: []u8,
+
+    /// Null if there's nothing.
+    fn take(r: *record.Recording) ?RecordingProblems {
+        var text: std.Io.Writer.Allocating = .init(global.gpa);
+        r.writeUnshown(&text.writer) catch |err| switch (err) {
+            error.WriteFailed => @panic("out of memory"),
+        };
+        if (text.written().len == 0) return null;
+        return .{
+            .text = text.toOwnedSlice() catch @panic("out of memory"),
+            .folder = std.fmt.allocPrint(global.gpa, "The recording is in {f}", .{std.unicode.fmtUtf16Le(r.dir)}) catch @panic("out of memory"),
+        };
+    }
+
+    fn showAndFree(problems: RecordingProblems, w: *Window) void {
+        defer global.gpa.free(problems.text);
+        defer global.gpa.free(problems.folder);
+        bb.stopClosing();
+        _ = bb.closeMenu();
+        showError(w, "Problem with a recording", problems.text, problems.folder);
+    }
+};
+
+/// `muted_message` stays in view when `message` is too long to.
+fn showError(w: *Window, title: []const u8, message: []const u8, muted_message: []const u8) void {
     const peb = std.os.windows.peb();
-    var buf: [2048 + 256]u8 = undefined;
-    const details = std.fmt.bufPrint(&buf, "Black Box ({t}), Windows {d}.{d}.{d}\r\n\r\n{s}\r\n{s}", .{
-        builtin.cpu.arch, peb.OSMajorVersion, peb.OSMinorVersion, peb.OSBuildNumber, title, message,
-    }) catch |err| switch (err) {
-        error.NoSpaceLeft => dialog.ellipsize(&buf),
-    };
-    var title_wide: [64]u16 = undefined;
-    var message_wide: [buf.len]u16 = undefined;
-    var details_wide: [buf.len]u16 = undefined;
+    // On the heap: a recording can have any number of problems.
+    var arena_instance: std.heap.ArenaAllocator = .init(global.gpa);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const separator = if (muted_message.len == 0) "" else "\r\n\r\n";
+    const details = std.fmt.allocPrint(arena, "Black Box ({t}), Windows {d}.{d}.{d}\r\n\r\n{s}\r\n{s}{s}{s}", .{
+        builtin.cpu.arch, peb.OSMajorVersion, peb.OSMinorVersion, peb.OSBuildNumber,
+        title,            message,            separator,          muted_message,
+    }) catch @panic("out of memory");
     switch (showDialog(w, .{
-        .title = wtf16(&title_wide, title),
-        .message = wtf16(&message_wide, message),
+        .title = wtf16Alloc(arena, title),
+        .message = wtf16Alloc(arena, message),
+        .muted_message = wtf16Alloc(arena, muted_message),
         .buttons = &.{
-            .{ .label = win32.L("Copy details"), .style = .normal, .text_to_copy = wtf16(&details_wide, details) },
+            .{ .label = win32.L("Copy details"), .style = .normal, .text_to_copy = wtf16Alloc(arena, details) },
             .{ .label = win32.L("Close"), .style = .primary },
         },
     })) {
@@ -1463,14 +1555,29 @@ fn wtf16(buf: []u16, wtf8: []const u8) []const u16 {
     return buf[0 .. std.unicode.wtf8ToWtf16Le(buf, wtf8) catch |err| std.debug.panic("{t}: {s}", .{ err, wtf8 })];
 }
 
-/// Messages are still handled while it's open, so syncWindow can run again before it returns.
+fn wtf16Alloc(arena: std.mem.Allocator, wtf8: []const u8) []const u16 {
+    return std.unicode.wtf8ToWtf16LeAlloc(arena, wtf8) catch |err| switch (err) {
+        error.OutOfMemory => @panic("out of memory"),
+        error.InvalidWtf8 => std.debug.panic("invalid WTF-8: {s}", .{wtf8}),
+    };
+}
+
+/// Messages are still handled while it's open, so syncWindow can run again before it returns,
+/// and another dialog can open over it.
 fn showDialog(w: *Window, spec: dialog.Spec) dialog.Result {
     hideMenu(w);
+    const under = w.dialog_hwnd;
+    defer w.dialog_hwnd = under;
     return dialog.show(.{
         .window_title = win32.L("Black Box"),
-        .owner = w.hwnd,
-        .before_show = applyCaptureExclusion,
+        .owner = under orelse w.hwnd,
+        .before_show = beforeShowDialog,
     }, spec);
+}
+
+fn beforeShowDialog(hwnd: win32.HWND) void {
+    global.window.?.dialog_hwnd = hwnd;
+    applyCaptureExclusion(hwnd);
 }
 
 /// Applies bb's window state (quit, device lists, menu, captures, minimize, always on top,
@@ -1507,6 +1614,7 @@ fn syncWindow(w: *Window) void {
                     w,
                     if (some) "Couldn't list all webcams" else "Couldn't list webcams",
                     if (problems.cut_short) dialog.ellipsize(&buf) else problems.fixed.buffered(),
+                    "",
                 );
             }
         },
@@ -1590,11 +1698,10 @@ fn knownFolderPath(gpa: std.mem.Allocator, id: *const win32.Guid, suffixes: []co
 
 fn refreshDisk() void {
     var avail: win32.ULARGE_INTEGER = undefined;
-    var total: win32.ULARGE_INTEGER = undefined;
-    if (0 == win32.GetDiskFreeSpaceExW(global.rec_dir, &avail, &total, null))
-        win32.panicWin32("GetDiskFreeSpaceEx", win32.GetLastError());
-    global.disk.free = avail.QuadPart;
-    global.disk.total = total.QuadPart;
+    global.disk.free = if (0 == win32.GetDiskFreeSpaceExW(global.rec_dir, &avail, null, null))
+        .{ .failed = @backingInt(win32.GetLastError()) }
+    else
+        .{ .bytes = avail.QuadPart };
     bb.setDisk(global.disk);
 }
 
@@ -1607,24 +1714,55 @@ fn recordingElapsedMs(w: *const Window) ?u64 {
     return (record.qpc100ns() - r.start_qpc) / 10_000;
 }
 
-fn paint(w: *Window, comptime which: enum { main, menu, note }) void {
-    const hwnd = switch (which) {
-        .main => w.hwnd,
-        .menu => w.menu_hwnd,
-        .note => w.note_hwnd,
-    };
+fn paint(w: *Window, comptime which: Window.Which) void {
+    const hwnd = w.hwndOf(which);
     _, const ps = win32.beginPaint(hwnd);
     defer win32.endPaint(hwnd, &ps);
     // Debug info. A capture's recorder is the window thread's to read, see attachRecorder.
     for (w.captures.items) |c| bb.setSourceBuffer(c.id(), if (c.recorder()) |tw| tw.buffer() else null);
 
+    var p: dialog.Problem = undefined;
+    draw(w, which, hwnd, &p) catch |err| switch (err) {
+        error.Failed => return drawingFailed(w, which, p),
+    };
+    w.has_drawn = true;
+    if (w.drawing_failed) |f| if (f.which == which) {
+        w.drawing_failed = null;
+        // The others lost what they'd drawn too.
+        w.invalidateAll();
+    };
+}
+
+/// How long drawing can fail before the user is told: losing the GPU (a driver update or reset)
+/// is usually over sooner.
+const drawing_failed_ms = 5000;
+
+/// Whatever failed, drawing starts over with a new device: right away, then once a second (the
+/// disk timer).
+fn drawingFailed(w: *Window, which: Window.Which, p: dialog.Problem) void {
+    if (!w.has_drawn) std.debug.panic("couldn't draw the window: {f}", .{p});
+    w.releaseGpu();
+    const now = record.qpc100ns();
+    if (w.drawing_failed) |*f| {
+        f.problem = p;
+        if (f.told or now - f.since_qpc < drawing_failed_ms * 10_000) return;
+        f.told = true;
+        // Not shown from here, which is in the middle of WM_PAINT.
+        if (0 == win32.PostMessageW(w.hwnd, drawing_failed_msg, 0, 0)) win32.panicWin32("PostMessage(drawing failed)", win32.GetLastError());
+    } else {
+        w.drawing_failed = .{ .which = which, .since_qpc = now, .problem = p, .told = false };
+        w.invalidateAll();
+    }
+}
+
+fn draw(w: *Window, comptime which: Window.Which, hwnd: win32.HWND, p: *dialog.Problem) error{Failed}!void {
     const size = win32.getClientSize(hwnd);
     // The menu is laid out at our window's DPI (bb.menuRect), even if it hangs onto a
     // monitor with another.
     const dpi = win32.dpiFromHwnd(w.hwnd);
 
     const gpu: *Gpu = if (w.gpu) |*g| g else blk: {
-        w.gpu = .init();
+        w.gpu = try .init(p);
         break :blk &w.gpu.?;
     };
     const target_slot = switch (which) {
@@ -1633,13 +1771,14 @@ fn paint(w: *Window, comptime which: enum { main, menu, note }) void {
         .note => &w.note_target,
     };
     const target: *Target = if (target_slot.*) |*t| t else blk: {
-        target_slot.* = .init(gpu, hwnd);
+        target_slot.* = try .init(gpu, hwnd, p);
         break :blk &target_slot.*.?;
     };
     const text_formats = w.textFormats(dpi);
 
-    const dc = target.beginFrame(gpu, size);
-    const painter: Painter = .{ .target = &dc.ID2D1RenderTarget, .brush = gpu.brush, .text_formats = text_formats };
+    const dc = try target.beginFrame(gpu, size, p);
+    var problem: ?dialog.Problem = null;
+    const painter: Painter = .{ .target = &dc.ID2D1RenderTarget, .brush = gpu.brush, .text_formats = text_formats, .problem = &problem };
     switch (which) {
         .main => {
             bb.setRecordingElapsed(recordingElapsedMs(w));
@@ -1650,20 +1789,18 @@ fn paint(w: *Window, comptime which: enum { main, menu, note }) void {
         .menu => bb.paintMenu(&painter, size.cx, dpi),
         .note => bb.paintNote(&painter, size.cx, size.cy, dpi),
     }
-    target.endFrame(gpu) catch |err| switch (err) {
-        error.RecreateTarget => {
-            // Every window's target belongs to the lost device.
-            for ([_]*?Target{ &w.main_target, &w.menu_target, &w.note_target }) |slot| if (slot.*) |*t| {
-                t.deinit();
-                slot.* = null;
-            };
-            gpu.deinit();
-            w.gpu = null;
-            win32.invalidateHwnd(w.hwnd);
-            win32.invalidateHwnd(w.menu_hwnd);
-            win32.invalidateHwnd(w.note_hwnd);
-        },
-    };
+    const ended = target.endFrame(gpu, p);
+    if (problem) |first| {
+        p.* = first;
+        return error.Failed;
+    }
+    return ended;
+}
+
+fn check(p: *dialog.Problem, hr: win32.HRESULT, function: []const u8) error{Failed}!void {
+    if (!hr.failed) return;
+    p.* = .{ .function = function, .code = .{ .hresult = hr } };
+    return error.Failed;
 }
 
 /// Measures text for bb's layout, as Painter.text would draw it.
@@ -1813,6 +1950,8 @@ pub const Painter = struct {
     target: *const win32.ID2D1RenderTarget,
     brush: *win32.ID2D1SolidColorBrush,
     text_formats: *const TextFormats,
+    /// The first thing that couldn't be drawn.
+    problem: *?dialog.Problem,
 
     fn setColor(p: *const Painter, c: bb.Color) *win32.ID2D1Brush {
         const color = colorF(c);
@@ -1842,23 +1981,26 @@ pub const Painter = struct {
     /// Columns a pixel wide from `left`, column i filled from upper[i] down to lower[i], as one
     /// shape (a path along the tops, back along the bottoms) filled once with `gradient`.
     pub fn band(p: *const Painter, left: i32, upper: []const i32, lower: []const i32, gradient: bb.Gradient) void {
+        var problem: dialog.Problem = undefined;
+        p.fillBand(left, upper, lower, gradient, &problem) catch |err| switch (err) {
+            error.Failed => if (p.problem.* == null) {
+                p.problem.* = problem;
+            },
+        };
+    }
+
+    fn fillBand(p: *const Painter, left: i32, upper: []const i32, lower: []const i32, gradient: bb.Gradient, problem: *dialog.Problem) error{Failed}!void {
         std.debug.assert(upper.len == lower.len and upper.len <= bb.band_columns);
         if (upper.len == 0) return;
         var factory: *win32.ID2D1Factory = undefined;
         p.target.ID2D1Resource.GetFactory(&factory);
         defer _ = factory.IUnknown.Release();
         var geometry: *win32.ID2D1PathGeometry = undefined;
-        {
-            const hr = factory.CreatePathGeometry(&geometry);
-            if (hr.failed) win32.panicHresult("CreatePathGeometry", hr);
-        }
+        try check(problem, factory.CreatePathGeometry(&geometry), "CreatePathGeometry");
         defer _ = geometry.IUnknown.Release();
         {
             var sink: *win32.ID2D1GeometrySink = undefined;
-            {
-                const hr = geometry.Open(&sink);
-                if (hr.failed) win32.panicHresult("ID2D1PathGeometry.Open", hr);
-            }
+            try check(problem, geometry.Open(&sink), "ID2D1PathGeometry.Open");
             defer _ = sink.IUnknown.Release();
             const s = &sink.ID2D1SimplifiedGeometrySink;
             // Along the tops left to right, a step per column, then back along the bottoms.
@@ -1882,8 +2024,7 @@ pub const Painter = struct {
             s.BeginFigure(points[0], win32.D2D1_FIGURE_BEGIN_FILLED);
             s.AddLines(points[1..n].ptr, @intCast(n - 1));
             s.EndFigure(win32.D2D1_FIGURE_END_CLOSED);
-            const hr = s.Close();
-            if (hr.failed) win32.panicHresult("ID2D1GeometrySink.Close", hr);
+            try check(problem, s.Close(), "ID2D1GeometrySink.Close");
         }
         // The zones as hard stops: each color from its stop to the next, then the next color.
         var stops: [2 * 8]win32.D2D1_GRADIENT_STOP = undefined;
@@ -1898,10 +2039,7 @@ pub const Painter = struct {
             count += 2;
         }
         var collection: *win32.ID2D1GradientStopCollection = undefined;
-        {
-            const hr = p.target.CreateGradientStopCollection(&stops, @intCast(count), win32.D2D1_GAMMA_2_2, win32.D2D1_EXTEND_MODE_CLAMP, &collection);
-            if (hr.failed) win32.panicHresult("CreateGradientStopCollection", hr);
-        }
+        try check(problem, p.target.CreateGradientStopCollection(&stops, @intCast(count), win32.D2D1_GAMMA_2_2, win32.D2D1_EXTEND_MODE_CLAMP, &collection), "CreateGradientStopCollection");
         defer _ = collection.IUnknown.Release();
         var brush: *win32.ID2D1LinearGradientBrush = undefined;
         {
@@ -1909,8 +2047,7 @@ pub const Painter = struct {
                 .startPoint = .{ .x = 0, .y = @floatFromInt(gradient.bottom) },
                 .endPoint = .{ .x = 0, .y = @floatFromInt(gradient.top) },
             };
-            const hr = p.target.CreateLinearGradientBrush(&line, null, collection, &brush);
-            if (hr.failed) win32.panicHresult("CreateLinearGradientBrush", hr);
+            try check(problem, p.target.CreateLinearGradientBrush(&line, null, collection, &brush), "CreateLinearGradientBrush");
         }
         defer _ = brush.IUnknown.Release();
         p.target.FillGeometry(&geometry.ID2D1Geometry, &brush.ID2D1Brush, null);
@@ -2001,10 +2138,11 @@ fn iconCodepoint(icon: bb.Icon) u16 {
     };
 }
 
-/// UTF-8 to UTF-16, truncating text too long for `buf`. Invalid UTF-8 is a bug in our own strings.
-fn toWide(utf8: []const u8, buf: []u16) []const u16 {
+/// Truncates text too long for `buf`. Windows allows device names with broken characters (half a
+/// surrogate pair), so this does too.
+fn toWide(wtf8: []const u8, buf: []u16) []const u16 {
     var len: usize = 0;
-    var it = (std.unicode.Utf8View.init(utf8) catch |e| std.debug.panic("invalid UTF-8 '{s}': {t}", .{ utf8, e })).iterator();
+    var it = (std.unicode.Wtf8View.init(wtf8) catch |e| std.debug.panic("invalid text '{s}': {t}", .{ wtf8, e })).iterator();
     while (it.nextCodepoint()) |cp| {
         if (len + 2 > buf.len) break;
         if (cp < 0x10000) {
@@ -2046,50 +2184,41 @@ const Gpu = struct {
     dcomp: *win32.IDCompositionDesktopDevice,
     brush: *win32.ID2D1SolidColorBrush,
 
-    fn init() Gpu {
+    fn init(p: *dialog.Problem) error{Failed}!Gpu {
         var d3d_device: *win32.ID3D11Device = undefined;
-        {
-            const hr = win32.D3D11CreateDevice(
-                null,
-                win32.D3D_DRIVER_TYPE_HARDWARE,
-                null,
-                win32.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                null,
-                0,
-                win32.D3D11_SDK_VERSION,
-                &d3d_device,
-                null,
-                null,
-            );
-            if (hr.failed) win32.panicHresult("D3D11CreateDevice", hr);
-        }
+        try check(p, win32.D3D11CreateDevice(
+            null,
+            win32.D3D_DRIVER_TYPE_HARDWARE,
+            null,
+            win32.D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            null,
+            0,
+            win32.D3D11_SDK_VERSION,
+            &d3d_device,
+            null,
+            null,
+        ), "D3D11CreateDevice");
+        defer _ = d3d_device.IUnknown.Release();
+        return .fromDevice(d3d_device, p);
+    }
+
+    fn fromDevice(d3d_device: *win32.ID3D11Device, p: *dialog.Problem) error{Failed}!Gpu {
         var dxgi_device: *win32.IDXGIDevice = undefined;
-        {
-            const hr = d3d_device.IUnknown.QueryInterface(win32.IID_IDXGIDevice, @ptrCast(&dxgi_device));
-            if (hr.failed) win32.panicHresult("QueryInterface(IDXGIDevice)", hr);
-        }
+        try check(p, d3d_device.IUnknown.QueryInterface(win32.IID_IDXGIDevice, @ptrCast(&dxgi_device)), "QueryInterface(IDXGIDevice)");
         defer _ = dxgi_device.IUnknown.Release();
         var d2d_device: *win32.ID2D1Device = undefined;
-        {
-            const hr = win32.D2D1CreateDevice(dxgi_device, null, @ptrCast(&d2d_device));
-            if (hr.failed) win32.panicHresult("D2D1CreateDevice", hr);
-        }
+        try check(p, win32.D2D1CreateDevice(dxgi_device, null, @ptrCast(&d2d_device)), "D2D1CreateDevice");
+        errdefer _ = d2d_device.IUnknown.Release();
         var res_dc: *win32.ID2D1DeviceContext = undefined;
-        {
-            const hr = d2d_device.CreateDeviceContext(win32.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &res_dc);
-            if (hr.failed) win32.panicHresult("CreateDeviceContext", hr);
-        }
+        try check(p, d2d_device.CreateDeviceContext(win32.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &res_dc), "CreateDeviceContext");
+        errdefer _ = res_dc.IUnknown.Release();
         var brush: *win32.ID2D1SolidColorBrush = undefined;
-        {
-            const black: win32.D2D_COLOR_F = .{ .r = 0, .g = 0, .b = 0, .a = 1 };
-            const hr = res_dc.ID2D1RenderTarget.CreateSolidColorBrush(&black, null, &brush);
-            if (hr.failed) win32.panicHresult("CreateSolidColorBrush", hr);
-        }
+        const black: win32.D2D_COLOR_F = .{ .r = 0, .g = 0, .b = 0, .a = 1 };
+        try check(p, res_dc.ID2D1RenderTarget.CreateSolidColorBrush(&black, null, &brush), "CreateSolidColorBrush");
+        errdefer _ = brush.IUnknown.Release();
         var dcomp: *win32.IDCompositionDesktopDevice = undefined;
-        {
-            const hr = win32.DCompositionCreateDevice2(&d2d_device.IUnknown, win32.IID_IDCompositionDesktopDevice, @ptrCast(&dcomp));
-            if (hr.failed) win32.panicHresult("DCompositionCreateDevice2", hr);
-        }
+        try check(p, win32.DCompositionCreateDevice2(&d2d_device.IUnknown, win32.IID_IDCompositionDesktopDevice, @ptrCast(&dcomp)), "DCompositionCreateDevice2");
+        _ = d3d_device.IUnknown.AddRef();
         return .{
             .d3d_device = d3d_device,
             .d2d_device = d2d_device,
@@ -2117,21 +2246,14 @@ const Target = struct {
     surface_size: win32.D2D_SIZE_U = .{ .width = 0, .height = 0 },
     frame_dc: ?*win32.ID2D1DeviceContext = null,
 
-    fn init(gpu: *Gpu, hwnd: win32.HWND) Target {
+    fn init(gpu: *Gpu, hwnd: win32.HWND, p: *dialog.Problem) error{Failed}!Target {
         var target: *win32.IDCompositionTarget = undefined;
-        {
-            const hr = gpu.dcomp.CreateTargetForHwnd(hwnd, 1, @ptrCast(&target));
-            if (hr.failed) win32.panicHresult("CreateTargetForHwnd", hr);
-        }
+        try check(p, gpu.dcomp.CreateTargetForHwnd(hwnd, 1, @ptrCast(&target)), "CreateTargetForHwnd");
+        errdefer _ = target.IUnknown.Release();
         var visual: *win32.IDCompositionVisual2 = undefined;
-        {
-            const hr = gpu.dcomp.IDCompositionDevice2.CreateVisual(@ptrCast(&visual));
-            if (hr.failed) win32.panicHresult("CreateVisual", hr);
-        }
-        {
-            const hr = target.SetRoot(&visual.IDCompositionVisual);
-            if (hr.failed) win32.panicHresult("SetRoot", hr);
-        }
+        try check(p, gpu.dcomp.IDCompositionDevice2.CreateVisual(@ptrCast(&visual)), "CreateVisual");
+        errdefer _ = visual.IUnknown.Release();
+        try check(p, target.SetRoot(&visual.IDCompositionVisual), "SetRoot");
         return .{ .target = target, .visual = visual };
     }
 
@@ -2142,39 +2264,31 @@ const Target = struct {
         t.* = undefined;
     }
 
-    fn ensureSurface(t: *Target, gpu: *Gpu, size: win32.D2D_SIZE_U) void {
+    fn ensureSurface(t: *Target, gpu: *Gpu, size: win32.D2D_SIZE_U, p: *dialog.Problem) error{Failed}!void {
         if (t.surface != null and t.surface_size.width == size.width and t.surface_size.height == size.height) return;
         if (t.surface) |s| {
             _ = s.IUnknown.Release();
             t.surface = null;
         }
         var surface: *win32.IDCompositionSurface = undefined;
-        {
-            const hr = gpu.dcomp.IDCompositionDevice2.CreateSurface(
-                size.width,
-                size.height,
-                win32.DXGI_FORMAT_B8G8R8A8_UNORM,
-                win32.DXGI_ALPHA_MODE_PREMULTIPLIED,
-                @ptrCast(&surface),
-            );
-            if (hr.failed) win32.panicHresult("CreateSurface", hr);
-        }
-        {
-            const hr = t.visual.IDCompositionVisual.SetContent(&surface.IUnknown);
-            if (hr.failed) win32.panicHresult("SetContent", hr);
-        }
+        try check(p, gpu.dcomp.IDCompositionDevice2.CreateSurface(
+            size.width,
+            size.height,
+            win32.DXGI_FORMAT_B8G8R8A8_UNORM,
+            win32.DXGI_ALPHA_MODE_PREMULTIPLIED,
+            @ptrCast(&surface),
+        ), "CreateSurface");
+        errdefer _ = surface.IUnknown.Release();
+        try check(p, t.visual.IDCompositionVisual.SetContent(&surface.IUnknown), "SetContent");
         t.surface = surface;
         t.surface_size = size;
     }
 
-    fn beginFrame(t: *Target, gpu: *Gpu, client: win32.SIZE) *win32.ID2D1DeviceContext {
-        t.ensureSurface(gpu, .{ .width = @intCast(@max(client.cx, 1)), .height = @intCast(@max(client.cy, 1)) });
+    fn beginFrame(t: *Target, gpu: *Gpu, client: win32.SIZE, p: *dialog.Problem) error{Failed}!*win32.ID2D1DeviceContext {
+        try t.ensureSurface(gpu, .{ .width = @intCast(@max(client.cx, 1)), .height = @intCast(@max(client.cy, 1)) }, p);
         var dc: *win32.ID2D1DeviceContext = undefined;
         var offset: win32.POINT = undefined;
-        {
-            const hr = t.surface.?.BeginDraw(null, win32.IID_ID2D1DeviceContext, @ptrCast(&dc), &offset);
-            if (hr.failed) win32.panicHresult("IDCompositionSurface.BeginDraw", hr);
-        }
+        try check(p, t.surface.?.BeginDraw(null, win32.IID_ID2D1DeviceContext, @ptrCast(&dc), &offset), "IDCompositionSurface.BeginDraw");
         // We lay out in pixels, scaling by DPI ourselves.
         dc.ID2D1RenderTarget.SetDpi(96, 96);
         // ClearType needs an opaque background; ours is translucent.
@@ -2192,25 +2306,99 @@ const Target = struct {
         return dc;
     }
 
-    fn endFrame(t: *Target, gpu: *Gpu) error{RecreateTarget}!void {
+    fn endFrame(t: *Target, gpu: *Gpu, p: *dialog.Problem) error{Failed}!void {
         if (t.frame_dc) |dc| {
             _ = dc.IUnknown.Release();
             t.frame_dc = null;
         }
-        {
-            const hr = t.surface.?.EndDraw();
-            if (hr == win32.D2DERR_RECREATE_TARGET or hr == win32.DXGI_ERROR_DEVICE_REMOVED) return error.RecreateTarget;
-            if (hr.failed) win32.panicHresult("IDCompositionSurface.EndDraw", hr);
-        }
-        {
-            const hr = gpu.dcomp.IDCompositionDevice2.Commit();
-            if (hr.failed) win32.panicHresult("Commit", hr);
-        }
+        try check(p, t.surface.?.EndDraw(), "IDCompositionSurface.EndDraw");
+        try check(p, gpu.dcomp.IDCompositionDevice2.Commit(), "Commit");
     }
 };
 
 fn scale(v: i32, dpi: u32) i32 {
     return win32.scaleDpi(i32, v, dpi);
+}
+
+test toWide {
+    var buf: [4]u16 = undefined;
+    try std.testing.expectEqualSlices(u16, win32.L("a\u{1F3A4}"), toWide("a\u{1F3A4}", &buf));
+    // Half a surrogate pair, as Windows allows in a device's name.
+    try std.testing.expectEqualSlices(u16, &.{ 'M', 0xD83C, 'c' }, toWide("M\xED\xA0\xBCc", &buf));
+    try std.testing.expectEqualSlices(u16, win32.L("abc"), toWide("abc\u{1F3A4}", &buf));
+}
+
+test "drawing starts over when the GPU is lost" {
+    var p: dialog.Problem = undefined;
+    {
+        var gpu = Gpu.init(&p) catch |err| switch (err) {
+            // A machine without one.
+            error.Failed => if (p.code.?.hresult == win32.DXGI_ERROR_UNSUPPORTED) return error.SkipZigTest else {
+                std.debug.print("{f}\n", .{p});
+                return error.TestUnexpectedResult;
+            },
+        };
+        gpu.deinit();
+    }
+
+    // Unlike others, a D3D11 device made from a D3D12 one can be told to go away.
+    var d3d12: *win32.ID3D12Device5 = undefined;
+    try expectOk(win32.D3D12CreateDevice(null, .@"11_0", win32.IID_ID3D12Device5, @ptrCast(&d3d12)));
+    defer _ = d3d12.IUnknown.Release();
+    var d3d11: *win32.ID3D11Device = undefined;
+    try expectOk(win32.D3D11On12CreateDevice(&d3d12.IUnknown, @bitCast(win32.D3D11_CREATE_DEVICE_BGRA_SUPPORT), null, 0, null, 0, 0, &d3d11, null, null));
+    defer _ = d3d11.IUnknown.Release();
+
+    try expectOk(win32.DWriteCreateFactory(.SHARED, win32.IID_IDWriteFactory, @ptrCast(&global.dwrite_factory)));
+    defer _ = global.dwrite_factory.IUnknown.Release();
+    global.icon_family = findIconFont();
+    bb.init(std.testing.allocator);
+    defer bb.deinit();
+
+    // Never shown.
+    var hwnds: [3]win32.HWND = undefined;
+    for (&hwnds) |*hwnd| hwnd.* = win32.CreateWindowExW(.{ .NOREDIRECTIONBITMAP = 1 }, win32.L("Static"), null, win32.WS_POPUP, 0, 0, 448, 496, null, null, null, null) orelse
+        win32.panicWin32("CreateWindowEx", win32.GetLastError());
+    defer for (hwnds) |hwnd| if (0 == win32.DestroyWindow(hwnd)) win32.panicWin32("DestroyWindow", win32.GetLastError());
+    global.window = .{ .hwnd = hwnds[0], .menu_hwnd = hwnds[1], .note_hwnd = hwnds[2], .hinstance = undefined };
+    defer global.window = null;
+    const w = &global.window.?;
+    w.frame_clock = .{ .hwnd = w.hwnd, .thread = undefined, .stop_event = undefined, .wake_event = undefined };
+    defer if (w.text_formats) |*t| t.deinit();
+    defer w.releaseGpu();
+    w.gpu = try .fromDevice(d3d11, &p);
+
+    paint(w, .main);
+    try std.testing.expect(w.has_drawn);
+    try std.testing.expect(w.drawing_failed == null);
+
+    d3d12.RemoveDevice();
+    // Which call fails changes from one time to the next: Commit at first, BeginDraw later.
+    for (0..8) |_| try std.testing.expectError(error.Failed, draw(w, .main, w.hwnd, &p));
+    paint(w, .main);
+    try std.testing.expect(w.drawing_failed.?.problem.code.?.hresult.failed);
+    try std.testing.expect(w.gpu == null and w.main_target == null);
+
+    // Told once it's failed for long enough, once.
+    w.drawing_failed.?.since_qpc -= drawing_failed_ms * 10_000;
+    for ([_]bool{ true, false }) |tells| {
+        drawingFailed(w, .main, .{ .function = "D3D11CreateDevice", .code = .{ .hresult = win32.DXGI_ERROR_DEVICE_REMOVED } });
+        var msg: win32.MSG = undefined;
+        try std.testing.expectEqual(tells, win32.PeekMessageW(&msg, w.hwnd, drawing_failed_msg, drawing_failed_msg, win32.PM_REMOVE) != 0);
+    }
+
+    // Another window drawing doesn't mean this one can.
+    paint(w, .note);
+    try std.testing.expect(w.drawing_failed != null);
+    paint(w, .main);
+    try std.testing.expect(w.drawing_failed == null);
+    try std.testing.expect(w.gpu != null and w.main_target != null);
+}
+
+fn expectOk(hr: win32.HRESULT) !void {
+    if (!hr.failed) return;
+    std.debug.print("failed, error 0x{X:0>8}\n", .{@as(u32, @bitCast(hr))});
+    return error.TestUnexpectedResult;
 }
 
 test {

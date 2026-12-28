@@ -497,6 +497,8 @@ pub const Recording = struct {
         problem: Problem,
         /// The track, or (id 0) the recording, stopped. Otherwise it's carrying on.
         stops: bool,
+        /// The user has seen it. The window's thread's.
+        shown: bool = false,
     };
 
     /// A track added to the recording: its file, and what it was recorded from.
@@ -700,6 +702,28 @@ pub const Recording = struct {
         global_gpa.destroy(r);
     }
 
+    /// From the window's thread: the failures the user hasn't seen, a line each, which count as
+    /// seen from now on.
+    pub fn writeUnshown(r: *Recording, w: *std.Io.Writer) error{WriteFailed}!void {
+        r.failures_lock.lock();
+        defer r.failures_lock.unlock();
+        var first = true;
+        for (r.failures.items) |*f| {
+            if (f.shown) continue;
+            f.shown = true;
+            if (!first) try w.writeAll("\r\n");
+            first = false;
+            for (r.added.items) |a| if (a.id == f.id) try w.print("{s}: ", .{a.file_name});
+            try w.print("{f}", .{f.problem});
+        }
+    }
+
+    pub fn setShown(r: *Recording, index: usize) void {
+        r.failures_lock.lock();
+        defer r.failures_lock.unlock();
+        r.failures.items[index].shown = true;
+    }
+
     /// The one a failed_msg is about, for the window's thread.
     pub fn failure(r: *Recording, index: usize) Failure {
         r.failures_lock.lock();
@@ -735,7 +759,7 @@ pub const Recording = struct {
     fn uniqueFileName(r: *Recording, name: []const u8, ext: []const u8) []const u8 {
         var safe_buf: [128]u8 = undefined;
         const suffix_max = " (4294967295).flac".len;
-        const cut = truncateUtf8(name, @min(safe_buf.len, max_path - r.dir.len - 1 - suffix_max));
+        const cut = bb.truncateUtf8(name, @min(safe_buf.len, max_path - r.dir.len - 1 - suffix_max));
         for (safe_buf[0..cut.len], cut) |*o, ch| o.* = switch (ch) {
             0...31, '<', '>', ':', '"', '/', '\\', '|', '?', '*' => '_',
             else => ch,
@@ -1015,7 +1039,7 @@ fn writerMain(r: *Recording) void {
 
 fn writeTrackStart(r: *Recording, tw: *AudioPoolSource) void {
     const info = &tw.info;
-    const name = truncateUtf8(info.device_name, max_device_name);
+    const name = bb.truncateUtf8(info.device_name, max_device_name);
     switch (info.media) {
         .audio => |a| {
             const df = a.device_format;
@@ -3237,26 +3261,6 @@ fn joinPath(buf: *PathBuf, dir: []const u16, name: []const u8) [:0]const u16 {
     return buf[0 .. dir.len + 1 + n :0];
 }
 
-/// The longest start of `s` of at most `max` bytes that doesn't end inside a character.
-pub fn truncateUtf8(s: []const u8, max: usize) []const u8 {
-    if (s.len <= max) return s;
-    var end = max;
-    // Back over continuation bytes (10xxxxxx) to the start of the character cut through.
-    while (end > 0 and s[end] & 0xC0 == 0x80) end -= 1;
-    return s[0..end];
-}
-
-test truncateUtf8 {
-    try std.testing.expectEqualStrings("abc", truncateUtf8("abc", 5));
-    try std.testing.expectEqualStrings("ab", truncateUtf8("abc", 2));
-    // "é" is 2 bytes, "日" 3: never half of one.
-    try std.testing.expectEqualStrings("a", truncateUtf8("a\u{e9}b", 2));
-    try std.testing.expectEqualStrings("a\u{e9}", truncateUtf8("a\u{e9}b", 3));
-    try std.testing.expectEqualStrings("", truncateUtf8("\u{65e5}\u{672c}", 2));
-    try std.testing.expectEqualStrings("\u{65e5}", truncateUtf8("\u{65e5}\u{672c}", 5));
-    try std.testing.expect(std.unicode.utf8ValidateSlice(truncateUtf8("\u{1F3A4} mic", 3)));
-}
-
 /// A SYSTEMTIME as the journal stores it (journal.FileHeader.started).
 fn timeWords(t: win32.SYSTEMTIME) [8]u16 {
     return .{ t.wYear, t.wMonth, t.wDayOfWeek, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds };
@@ -4306,6 +4310,35 @@ test "a file that can't be finished keeps the journal, and a recovery finishes i
     try std.testing.expect(!hasTestJournal(dir));
     try expectRecovered(gpa, crashed_dir, null);
     try expectSameFiles(gpa, crashed_dir, .recovered, dir);
+}
+
+test "what went wrong with a recording is told together, but not what was already shown" {
+    const r = testRecording(win32.L("unused"), false);
+    const gpa = r.allocator();
+    for ([_][]const u8{ "Mic.flac", "Cam.mp4" }, 1..) |name, id| r.added.append(gpa, .{
+        .id = @intCast(id),
+        .file_name = name,
+        .device_id = "",
+        .format = .{ .video = .{ .width = 0, .height = 0 } },
+    }) catch @panic("out of memory");
+    r.fail(0, .disk_full);
+    r.fail(1, .{ .track_file = .{ .action = .finish, .err = 5 } });
+    r.fail(2, .{ .track_file = .{ .action = .write, .err = 112 } });
+    r.warn(.kept_journal);
+    r.setShown(0);
+
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try r.writeUnshown(&w);
+    try std.testing.expectEqualStrings("Mic.flac: Finishing the recording file failed, error 5\r\n" ++
+        "Cam.mp4: Writing the recording file failed: the disk is full\r\n" ++
+        "Part of the recording couldn't be finished. \"blackbox recover\" with its folder tries again", w.buffered());
+    w.end = 0;
+    try r.writeUnshown(&w);
+    try std.testing.expectEqualStrings("", w.buffered());
+
+    r.added.deinit(gpa);
+    try freeTestRecording(r);
 }
 
 test "without room for the next journal file, what's recorded is still finished" {

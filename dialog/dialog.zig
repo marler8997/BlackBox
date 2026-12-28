@@ -97,6 +97,8 @@ test show {
         var owner: win32.HWND = undefined;
         var hwnd: win32.HWND = undefined;
         var owner_was_enabled: bool = undefined;
+        var opened_another = false;
+        const restored: win32.RECT = .{ .left = 100, .top = 100, .right = 1000, .bottom = 800 };
 
         fn opened(h: win32.HWND) void {
             hwnd = h;
@@ -109,8 +111,54 @@ test show {
             post(h, win32.WM_KEYDOWN, @backingInt(win32.VK_ESCAPE));
         }
 
+        fn holdEnter(h: win32.HWND) void {
+            const was_down = 1 << 30;
+            if (0 == win32.PostMessageW(h, win32.WM_KEYDOWN, @backingInt(win32.VK_RETURN), was_down)) win32.panicWin32("PostMessage", win32.GetLastError());
+            post(h, win32.WM_KEYDOWN, @backingInt(win32.VK_ESCAPE));
+        }
+
         fn close(h: win32.HWND) void {
             post(h, win32.WM_CLOSE, 0);
+        }
+
+        fn openAnother() bool {
+            // The timer goes on while the other is open.
+            if (opened_another) return false;
+            opened_another = true;
+            const under = hwnd;
+            var over: Spec = .{ .title = win32.L("Another"), .buttons = &.{} };
+            over.close_when = expectUnderDisabled;
+            std.debug.assert(show(.{ .window_title = win32.L("Black Box test"), .owner = under }, over) == .close_when);
+            std.debug.assert(win32.IsWindowEnabled(under) != 0);
+            std.debug.assert(win32.IsWindowEnabled(owner) == 0);
+            return true;
+        }
+
+        fn expectUnderDisabled() bool {
+            std.debug.assert(win32.IsWindowEnabled(hwnd) == 0);
+            return true;
+        }
+
+        fn expectOverRestored() bool {
+            var r: win32.RECT = undefined;
+            if (0 == win32.GetWindowRect(hwnd, &r)) win32.panicWin32("GetWindowRect", win32.GetLastError());
+            std.debug.assert(@abs(r.left + r.right - (restored.left + restored.right)) <= 2);
+            std.debug.assert(@abs(r.top + r.bottom - (restored.top + restored.bottom)) <= 2);
+            return true;
+        }
+
+        fn expectFits() bool {
+            const l = &dialogFromHwnd(hwnd).layout;
+            var p: Problem = undefined;
+            const work = workArea(hwnd, &p) catch std.debug.panic("{f}", .{p});
+            var r: win32.RECT = undefined;
+            if (0 == win32.GetWindowRect(hwnd, &r)) win32.panicWin32("GetWindowRect", win32.GetLastError());
+            std.debug.assert(r.top >= work.top and r.bottom <= work.bottom);
+            std.debug.assert(l.message.top < l.message.bottom);
+            std.debug.assert(l.message.bottom < l.muted_message.top);
+            std.debug.assert(l.muted_message.bottom < l.buttons_top);
+            std.debug.assert(l.button(1, 0).bottom < l.client.cy);
+            return true;
         }
 
         fn post(h: win32.HWND, msg: u32, wparam: win32.WPARAM) void {
@@ -188,6 +236,27 @@ test show {
     var no_primary = spec;
     no_primary.buttons = buttons[1..];
     try std.testing.expectEqual(Result.dismissed, show(.{ .window_title = title, .owner = t.owner, .before_show = t.pressKeys }, no_primary));
+
+    try std.testing.expectEqual(Result.dismissed, show(.{ .window_title = title, .owner = t.owner, .before_show = t.holdEnter }, spec));
+
+    timed.close_when = t.openAnother;
+    try std.testing.expectEqual(Result.close_when, show(.{ .window_title = title, .owner = t.owner, .before_show = t.opened }, timed));
+    try std.testing.expect(win32.IsWindowEnabled(t.owner) != 0);
+
+    const minimized = win32.CreateWindowExW(.{}, win32.L("Static"), null, win32.WS_OVERLAPPEDWINDOW, t.restored.left, t.restored.top, t.restored.right - t.restored.left, t.restored.bottom - t.restored.top, null, null, null, null) orelse
+        win32.panicWin32("CreateWindowEx", win32.GetLastError());
+    defer if (0 == win32.DestroyWindow(minimized)) win32.panicWin32("DestroyWindow", win32.GetLastError());
+    _ = win32.ShowWindow(minimized, win32.SW_SHOWMINNOACTIVE);
+    timed.close_when = t.expectOverRestored;
+    try std.testing.expectEqual(Result.close_when, show(.{ .window_title = title, .owner = minimized, .before_show = t.opened }, timed));
+
+    const line = win32.L("A line.\r\n");
+    var tall: [300 * line.len]u16 = undefined;
+    for (0..300) |i| @memcpy(tall[i * line.len ..][0..line.len], line);
+    timed.message = &tall;
+    timed.close_when = t.expectFits;
+    try std.testing.expectEqual(Result.close_when, show(.{ .window_title = title, .owner = t.owner, .before_show = t.opened }, timed));
+    timed.message = spec.message;
 
     _ = win32.EnableWindow(t.owner, 0);
     try std.testing.expectEqual(Result.dismissed, show(.{ .window_title = title, .owner = t.owner, .before_show = t.close }, spec));
@@ -285,7 +354,13 @@ const Dialog = struct {
         const work = owner_work orelse try workArea(hwnd, p);
         var over = work;
         if (app.owner) |owner| {
-            if (0 == win32.GetWindowRect(owner, &over)) return p.lastError("GetWindowRect");
+            if (win32.IsIconic(owner) != 0) {
+                // Where it goes when it's restored.
+                var placement: win32.WINDOWPLACEMENT = undefined;
+                placement.length = @sizeOf(win32.WINDOWPLACEMENT);
+                if (0 == win32.GetWindowPlacement(owner, &placement)) return p.lastError("GetWindowPlacement");
+                over = placement.rcNormalPosition;
+            } else if (0 == win32.GetWindowRect(owner, &over)) return p.lastError("GetWindowRect");
         }
         try d.sizeAndCenter(hwnd, work, over, p);
         if (d.spec.close_when != null) {
@@ -330,26 +405,28 @@ const Dialog = struct {
         fonts.body = try Fonts.font(dpi, 15, .NORMAL, p);
         const hdc = win32.GetDC(hwnd) orelse return p.lastError("GetDC");
         defer if (0 == win32.ReleaseDC(hwnd, hdc)) win32.panicWin32("ReleaseDC", win32.GetLastError());
-        d.layout = try .init(d.spec, dpi, hdc, fonts.body.?, p);
+        const work = try workArea(hwnd, p);
+        const frame = try frameSize(.{ .cx = 0, .cy = 0 }, dpi, p);
+        d.layout = try .init(d.spec, dpi, work.bottom - work.top - frame.cy, hdc, fonts.body.?, p);
         d.fonts.deinit();
         d.fonts = fonts;
         d.dpi = dpi;
     }
 
-    fn frameSize(d: *const Dialog, p: *Problem) error{Failed}!win32.SIZE {
-        var frame: win32.RECT = .{ .left = 0, .top = 0, .right = d.layout.client.cx, .bottom = d.layout.client.cy };
+    fn frameSize(client: win32.SIZE, dpi: u32, p: *Problem) error{Failed}!win32.SIZE {
+        var frame: win32.RECT = .{ .left = 0, .top = 0, .right = client.cx, .bottom = client.cy };
         if (0 == win32.AdjustWindowRectExForDpi(
             &frame,
             style,
             0,
             .{},
-            d.dpi,
+            dpi,
         )) return p.lastError("AdjustWindowRectExForDpi");
         return .{ .cx = frame.right - frame.left, .cy = frame.bottom - frame.top };
     }
 
     fn sizeAndCenter(d: *const Dialog, hwnd: win32.HWND, work: win32.RECT, over: win32.RECT, p: *Problem) error{Failed}!void {
-        const frame = try d.frameSize(p);
+        const frame = try frameSize(d.layout.client, d.dpi, p);
         const x = over.left + @divTrunc(over.right - over.left - frame.cx, 2);
         const y = over.top + @divTrunc(over.bottom - over.top - frame.cy, 2);
         if (0 == win32.SetWindowPos(
@@ -413,7 +490,7 @@ const Dialog = struct {
 
         _ = win32.SelectObject(hdc, d.fonts.body.?) orelse return p.noCode("SelectObject");
         var message = l.message;
-        try drawText(hdc, d.spec.message, &message, color.text, wrap, p);
+        try drawText(hdc, d.spec.message, &message, color.text, .{ .WORDBREAK = 1, .EDITCONTROL = 1, .END_ELLIPSIS = 1 }, p);
         var muted_message = l.muted_message;
         try drawText(hdc, d.spec.muted_message, &muted_message, color.dim, wrap, p);
         for (d.spec.buttons, 0..) |button, i| {
@@ -491,7 +568,7 @@ const Layout = struct {
     button_height: i32,
     gap: i32,
 
-    fn init(spec: Spec, dpi: u32, hdc: win32.HDC, body: win32.HFONT, p: *Problem) error{Failed}!Layout {
+    fn init(spec: Spec, dpi: u32, max_client_height: i32, hdc: win32.HDC, body: win32.HFONT, p: *Problem) error{Failed}!Layout {
         const width = scale(480, dpi);
         const margin = scale(20, dpi);
         const gap = scale(10, dpi);
@@ -516,6 +593,14 @@ const Layout = struct {
             if (text.len == 0) continue;
             try drawText(hdc, text, r, color.text, .{ .CALCRECT = 1, .WORDBREAK = 1, .EDITCONTROL = 1 }, p);
             y = r.bottom + scale(4, dpi);
+        }
+        const too_tall = y + gap * 2 + l.button_height + margin - max_client_height;
+        if (too_tall > 0) {
+            const cut = @min(too_tall, l.message.bottom - l.message.top);
+            l.message.bottom -= cut;
+            l.muted_message.top -= cut;
+            l.muted_message.bottom -= cut;
+            y -= cut;
         }
         l.buttons_top = y + gap * 2;
         l.client = .{ .cx = width, .cy = l.buttons_top + l.button_height + margin };
@@ -666,6 +751,9 @@ fn onMessage(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPA
         },
         win32.WM_KEYDOWN => {
             const d = dialogFromHwnd(hwnd);
+            // Held since before the dialog opened, it isn't an answer to it.
+            const was_down = @as(usize, @bitCast(lparam)) & 1 << 30 != 0;
+            if (was_down) return 0;
             // Not converted to VIRTUAL_KEY, it doesn't name every code.
             switch (wparam) {
                 @backingInt(win32.VK_ESCAPE) => d.end(hwnd, .dismissed),
@@ -686,7 +774,7 @@ fn onMessage(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPA
             const d = dialogFromHwnd(hwnd);
             try d.setDpi(hwnd, @intCast(wparam), p);
             const size: *win32.SIZE = @ptrFromInt(@as(usize, @bitCast(lparam)));
-            size.* = try d.frameSize(p);
+            size.* = try Dialog.frameSize(d.layout.client, d.dpi, p);
             // Use this size, instead of scaling the old one.
             return 1;
         },

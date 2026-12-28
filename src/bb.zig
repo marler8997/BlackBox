@@ -7,8 +7,12 @@ pub const Disk = struct {
     /// Folder recordings are saved to.
     out_dir: []const u8 = "",
     is_system: bool = false,
-    free: u64 = 0,
-    total: u64 = 0,
+    free: union(enum) {
+        unknown,
+        bytes: u64,
+        /// The Windows error checking it failed with.
+        failed: u32,
+    } = .unknown,
 };
 
 pub const Rect = struct {
@@ -481,20 +485,46 @@ pub const Message = struct {
     buf: [200]u8 = undefined,
     len: u8 = 0,
 
-    /// Truncates text that doesn't fit.
+    /// Truncates text that doesn't fit: put text of any length (a device's name) after an error
+    /// code, not before it.
     pub fn init(comptime fmt: []const u8, args: anytype) Message {
         var m: Message = .{};
-        const text = std.fmt.bufPrint(&m.buf, fmt, args) catch blk: {
-            m.buf[m.buf.len - 3 ..].* = "...".*;
-            break :blk &m.buf;
-        };
-        m.len = @intCast(text.len);
+        if (std.fmt.bufPrint(&m.buf, fmt, args)) |text| {
+            m.len = @intCast(text.len);
+        } else |err| switch (err) {
+            error.NoSpaceLeft => {
+                const dots = "...";
+                const end = truncateUtf8(&m.buf, m.buf.len - dots.len).len;
+                m.buf[end..][0..dots.len].* = dots.*;
+                m.len = @intCast(end + dots.len);
+            },
+        }
         return m;
     }
     pub fn slice(m: *const Message) []const u8 {
         return m.buf[0..m.len];
     }
 };
+
+/// The longest start of `s` of at most `max` bytes that doesn't end inside a character.
+pub fn truncateUtf8(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var end = max;
+    // Back over continuation bytes (10xxxxxx) to the start of the character cut through.
+    while (end > 0 and s[end] & 0xC0 == 0x80) end -= 1;
+    return s[0..end];
+}
+
+test truncateUtf8 {
+    try std.testing.expectEqualStrings("abc", truncateUtf8("abc", 5));
+    try std.testing.expectEqualStrings("ab", truncateUtf8("abc", 2));
+    // "é" is 2 bytes, "日" 3: never half of one.
+    try std.testing.expectEqualStrings("a", truncateUtf8("a\u{e9}b", 2));
+    try std.testing.expectEqualStrings("a\u{e9}", truncateUtf8("a\u{e9}b", 3));
+    try std.testing.expectEqualStrings("", truncateUtf8("\u{65e5}\u{672c}", 2));
+    try std.testing.expectEqualStrings("\u{65e5}", truncateUtf8("\u{65e5}\u{672c}", 5));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(truncateUtf8("\u{1F3A4} mic", 3)));
+}
 
 /// Recent audio levels, a Bucket per `bucket_ms` of audio, newest last, and how often it
 /// clipped. Written by one capture thread and read while painting, so the shared fields are
@@ -1439,7 +1469,7 @@ pub fn isRecording() bool {
 
 /// Quit was asked for while recording, or while a recording's files are still being finished:
 /// recording stops, nothing new can start, and the top bar says the window closes once the
-/// files are done (the platform closes it then, if it's still closing: see setProblem).
+/// files are done (the platform closes it then, if it's still closing: see stopClosing).
 pub fn closeWhenFinished() void {
     // Again (the window closed again, while closing): how much is left stays.
     if (state.mode != .closing) state.mode = .{ .closing = null };
@@ -1449,19 +1479,22 @@ pub fn isClosing() bool {
     return state.mode == .closing;
 }
 
+/// The window stays, so a problem is seen, not closed over; quitting again closes it.
+pub fn stopClosing() void {
+    if (state.mode == .closing) state.mode = .idle;
+}
+
 /// The recording as a whole couldn't start or continue: it stops, and the message shows in
-/// the top bar until the next one. While closing, it stops closing too (see setProblem).
+/// the top bar until the next one. While closing, it stops closing too (see stopClosing).
 pub fn recordingFailed(message: Message) void {
     state.mode = .idle;
     state.recording_error = message;
 }
 
-/// A problem that stopped nothing (a recording's progress couldn't be saved, or one being
-/// finished failed): shown under the top bar, until the next one or the next recording. While
-/// closing, it stops closing: the window stays, so the problem is seen, not closed over;
-/// quitting again closes it.
+/// A problem that stopped nothing (the recording's progress couldn't be saved): shown under
+/// the top bar, until the next one or the next recording. While closing, it stops closing.
 pub fn setProblem(message: Message) void {
-    if (state.mode == .closing) state.mode = .idle;
+    stopClosing();
     state.problem = message;
 }
 
@@ -1471,8 +1504,6 @@ pub fn setRecordingElapsed(ms: ?u64) void {
     state.recording_elapsed_ms = ms;
 }
 
-/// Recording this source failed (the recording goes on for the others). Cleared when the
-/// next recording starts. Ignored if the source is gone.
 /// Debug: a source's recording buffer, null when it isn't recording. Ignored if the source is
 /// gone.
 pub fn setSourceBuffer(id: u32, buffer: ?Buffer) void {
@@ -1485,8 +1516,12 @@ pub const Buffer = struct {
     ms: u32,
 };
 
-pub fn setSourceRecordError(id: u32, message: Message) void {
-    if (findSource(id)) |s| s.record_error = message;
+/// Recording this source failed (the recording goes on for the others). Cleared when the
+/// next recording starts. False if the source is gone, so there's nowhere to show it.
+pub fn setSourceRecordError(id: u32, message: Message) bool {
+    const s = findSource(id) orelse return false;
+    s.record_error = message;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1596,20 +1631,25 @@ const closing_text_prefix = "Finishing the recording\u{2026} ";
 /// The recording time the disk has room for (an estimate, see averageRate), then faintly,
 /// what it's from: free space and the rate.
 fn paintStatus(p: anytype, s: Scale, r: Rect) void {
-    const d = state.disk;
-    // Before the platform's first setDisk: a volume is never 0 bytes.
-    if (d.total == 0) return p.text("Checking free space\u{2026}", r, .small, color.dim, .left);
+    const free = switch (state.disk.free) {
+        .unknown => return p.text("Checking free space\u{2026}", r, .small, color.dim, .left),
+        .bytes => |n| n,
+        .failed => |code| {
+            var buf: [64]u8 = undefined;
+            return p.text(std.fmt.bufPrint(&buf, "Couldn't check free space, error {d}", .{code}) catch unreachable, r, .small, color.amber, .left);
+        },
+    };
     // Nothing to record yet: no time to tell, just the space.
     const rate = averageRate() orelse {
         var buf: [64]u8 = undefined;
-        return p.text(std.fmt.bufPrint(&buf, "{f} free", .{fmtBytes(d.free)}) catch unreachable, r, .small, color.text, .left);
+        return p.text(std.fmt.bufPrint(&buf, "{f} free", .{fmtBytes(free)}) catch unreachable, r, .small, color.text, .left);
     };
     var time_buf: [64]u8 = undefined;
-    const left_s: u64 = @intFromFloat(@as(f64, @floatFromInt(d.free)) / rate);
+    const left_s: u64 = @intFromFloat(@as(f64, @floatFromInt(free)) / rate);
     const time = std.fmt.bufPrint(&time_buf, "{f} left", .{fmtDuration(left_s)}) catch unreachable;
     p.text(time, r, .small, color.text, .left);
     var details_buf: [64]u8 = undefined;
-    const details = std.fmt.bufPrint(&details_buf, "{f} \u{00B7} {f}/s", .{ fmtBytes(d.free), fmtBytes(@intFromFloat(rate)) }) catch unreachable;
+    const details = std.fmt.bufPrint(&details_buf, "{f} \u{00B7} {f}/s", .{ fmtBytes(free), fmtBytes(@intFromFloat(rate)) }) catch unreachable;
     const x = r.left + p.textWidth(time, .small) + s.px(12);
     p.text(details, .{ .left = x, .top = r.top, .right = r.right, .bottom = r.bottom }, .small, color.faint, .left);
 }
@@ -2799,7 +2839,7 @@ test "the status: how long the disk lasts at the tracks' rate" {
     // 16-bit stereo at 48 kHz, captured as float: FLAC keeps the device's 16 bits, at 60%,
     // 115.2 KB/s. 5 h 20 m of that.
     const rate = 48000 * 2 * 2 * 6 / 10;
-    setDisk(.{ .free = rate * (5 * 3600 + 20 * 60), .total = 1 << 40 });
+    setDisk(.{ .free = .{ .bytes = rate * (5 * 3600 + 20 * 60) } });
     testPaint(&p);
     // Not capturing yet: no rate to go by.
     try p.expectText("2.2 GB free");
@@ -2814,6 +2854,14 @@ test "the status: how long the disk lasts at the tracks' rate" {
 
     // A device whose format isn't known: what's captured, up to the 24 bits FLAC stores.
     state.sources.items[0].device.?.format = null;
+    testPaint(&p);
+    try p.expectText("2.2 GB \u{00B7} 172.8 KB/s");
+
+    setDisk(.{ .free = .{ .failed = 21 } });
+    testPaint(&p);
+    try p.expectText("Couldn't check free space, error 21");
+    try std.testing.expectEqual(null, p.find("2.2 GB \u{00B7} 172.8 KB/s"));
+    setDisk(.{ .free = .{ .bytes = 2_211_840_000 } });
     testPaint(&p);
     try p.expectText("2.2 GB \u{00B7} 172.8 KB/s");
 
@@ -2949,6 +2997,27 @@ test "a message too long for its buffer ends in an ellipsis" {
     const xs: [300]u8 = @splat('x');
     const long: Message = .init("{s}", .{&xs});
     try std.testing.expectEqualStrings(xs[0..197] ++ "...", long.slice());
+    // Never half a character, whichever byte of it the end falls on.
+    inline for (0..4) |n| {
+        const cut: Message = .init("{s}", .{xs[0 .. 194 + n] ++ "\u{1F3A4}" ++ xs[0..100]});
+        try std.testing.expect(std.unicode.utf8ValidateSlice(cut.slice()));
+        try std.testing.expectEqualStrings(xs[0 .. 194 + n] ++ "...", cut.slice());
+    }
+    const fits: Message = .init("{s}", .{xs[0..193] ++ "\u{1F3A4}" ++ xs[0..100]});
+    try std.testing.expectEqualStrings(xs[0..193] ++ "\u{1F3A4}...", fits.slice());
+}
+
+test "a failed track says so on its source, if there still is one" {
+    init(std.testing.allocator);
+    defer deinit();
+    var p: TestPainter = .{};
+    addSource(.microphone, try testDevice("Mic", .microphone));
+    const id = sources()[0].id;
+    try std.testing.expect(setSourceRecordError(id, .init("Writing the recording file failed, error 5", .{})));
+    testPaint(&p);
+    try p.expectText("Writing the recording file failed, error 5");
+    removeSource(id);
+    try std.testing.expect(!setSourceRecordError(id, .init("Writing the recording file failed, error 5", .{})));
 }
 
 test fmtDuration {

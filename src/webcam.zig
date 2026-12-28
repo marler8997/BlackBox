@@ -391,13 +391,13 @@ fn capture(c: *Capture, p: *video.Problem) error{Failed}!void {
         .bitrate = f.bitrate(),
         .path = if (gpu != null) .gpu else if (encoder.hardware) .hardware else .software,
     };
-    const name = record.truncateUtf8(encoder.name(), live.encoder_buf.len);
+    const name = bb.truncateUtf8(encoder.name(), live.encoder_buf.len);
     @memcpy(live.encoder_buf[0..name.len], name);
     live.encoder_len = @intCast(name.len);
     if (encoder.hardware) {
         // DXGI's description is 128 UTF-16 units: up to 3 bytes each.
         var gpu_name: [3 * 128]u8 = undefined;
-        const g = record.truncateUtf8(video.adapterName(encoder.adapter, &gpu_name), live.gpu_buf.len);
+        const g = bb.truncateUtf8(video.adapterName(encoder.adapter, &gpu_name), live.gpu_buf.len);
         @memcpy(live.gpu_buf[0..g.len], g);
         live.gpu_len = @intCast(g.len);
     }
