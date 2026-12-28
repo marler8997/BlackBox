@@ -408,15 +408,19 @@ fn capture(c: *Capture, p: *video.Problem) error{Failed}!void {
         live.camera_format_len = @intCast(w.end);
         live.camera_converted = !std.mem.eql(u8, &camera.native_subtype.Bytes, &f.subtype.Bytes);
     }
-    c.setState(.{ .live = live });
+    try captureFrames(c, live, &camera, &encoder, p);
+}
 
+/// From the opened camera to the encoder: `live` from the first frame on. Returns when stopped
+/// (stop_event), or fails.
+fn captureFrames(c: *Capture, live: bb.SourceStatus.VideoLive, camera: *Camera, encoder: *video.Encoder, p: *video.Problem) error{Failed}!void {
     var sink: RecorderSink = .{ .c = c };
     var number: u64 = 0;
-    // When the last frame came (or it went live): a stall is counted from there, whatever
-    // else wakes the thread meanwhile (drains, frameless stream ticks).
+    // When the last frame came (or the camera was opened): a stall is counted from there,
+    // whatever else wakes the thread meanwhile (drains, frameless stream ticks).
     var last_frame_qpc = record.qpc100ns();
     try camera.request(p);
-    const handles = [_]?win32.HANDLE{ c.stop_event, c.drain_event, callback.event };
+    const handles = [_]?win32.HANDLE{ c.stop_event, c.drain_event, camera.callback.event };
     while (true) {
         const limit_hns = @as(u64, if (number == 0) Capture.first_frame_ms else Capture.stall_ms) * 10_000;
         const now = record.qpc100ns();
@@ -446,6 +450,8 @@ fn capture(c: *Capture, p: *video.Problem) error{Failed}!void {
         const frame = (try camera.take(p)) orelse continue;
         defer _ = frame.sample.IUnknown.Release();
         last_frame_qpc = record.qpc100ns();
+        // Not before: a recording started then would have no video until this frame.
+        if (number == 0) c.setState(.{ .live = live });
         // The next frame is read while this one is encoded.
         try camera.request(p);
         defer number += 1;
@@ -976,6 +982,69 @@ test "waiting for a webcam's drain ends when its thread has exited" {
     try std.testing.expect(!c.drain_requested.load(.acquire));
 }
 
+test "a webcam is live from its first frame, not before" {
+    if (win32.MFStartup(win32.MF_VERSION, win32.MFSTARTUP_FULL).failed) return error.SkipZigTest;
+    defer video.mfShutdown();
+    const hwnd = win32.CreateWindowExW(.{}, win32.L("Message"), null, .{}, 0, 0, 0, 0, win32.HWND_MESSAGE, null, null, null) orelse
+        win32.panicWin32("CreateWindowEx(message-only)", win32.GetLastError());
+    defer if (0 == win32.DestroyWindow(hwnd)) win32.panicWin32("DestroyWindow", win32.GetLastError());
+    var c: Capture = .{
+        .id = 1,
+        .symbolic_link = undefined,
+        .hwnd = hwnd,
+        .thread = undefined,
+        .gpa = std.testing.allocator,
+        .stop_event = createEvent(true),
+        .exited_event = createEvent(true),
+        .drain_event = createEvent(false),
+        .drained_event = createEvent(false),
+    };
+    defer for ([_]win32.HANDLE{ c.stop_event, c.drain_event, c.drained_event, c.exited_event }) |h| win32.closeHandle(h);
+    const callback = ReaderCallback.create(std.testing.allocator);
+    defer callback.release();
+
+    // Gives two gaps, then a frame, then fails, noting whether the webcam was live at each read.
+    const Reader = struct {
+        iface: win32.IMFSourceReader = .{ .vtable = &vtable },
+        c: *Capture,
+        callback: *ReaderCallback,
+        reads: u32 = 0,
+        live: [4]bool = undefined,
+
+        const vtable: win32.IMFSourceReader.VTable = blk: {
+            var v: win32.IMFSourceReader.VTable = undefined;
+            v.ReadSample = readSample;
+            break :blk v;
+        };
+
+        fn readSample(iface: *const win32.IMFSourceReader, _: u32, _: u32, _: ?*u32, _: ?*u32, _: ?*i64, _: ?*?*win32.IMFSample) callconv(.winapi) win32.HRESULT {
+            const reader: *@This() = @constCast(@alignCast(@fieldParentPtr("iface", iface)));
+            reader.live[reader.reads] = reader.c.isLive();
+            reader.reads += 1;
+            var sample: ?*win32.IMFSample = null;
+            switch (reader.reads) {
+                1, 2 => {},
+                3 => {
+                    const hr = win32.MFCreateSample(&sample);
+                    if (hr.failed) win32.panicHresult("MFCreateSample", hr);
+                },
+                else => return win32.E_FAIL,
+            }
+            defer if (sample) |s| {
+                _ = s.IUnknown.Release();
+            };
+            return reader.callback.iface.OnReadSample(win32.S_OK, 0, 0, 0, sample);
+        }
+    };
+    var reader: Reader = .{ .c = &c, .callback = callback };
+    var camera: Camera = .{ .source = undefined, .reader = &reader.iface, .format = undefined, .native_subtype = undefined, .callback = callback };
+    var p: video.Problem = undefined;
+    // The read that fails comes before the frame is encoded.
+    try std.testing.expectError(error.Failed, captureFrames(&c, undefined, &camera, undefined, &p));
+    try std.testing.expectEqual(win32.E_FAIL, p.camera_call.hr);
+    try std.testing.expectEqual([4]bool{ false, false, false, true }, reader.live);
+}
+
 test "a webcam's capture starts, and stops at once" {
     {
         const hr = win32.CoInitializeEx(null, win32.COINIT_MULTITHREADED);
@@ -1000,8 +1069,8 @@ test "a webcam's capture starts, and stops at once" {
     const c = Capture.create(gpa, 1, id, hwnd);
     var destroyed = false;
     defer if (!destroyed) c.destroy(gpa);
-    // Live within the first frame's allowance (opening a camera can take a few seconds).
-    const deadline = record.qpc100ns() + Capture.first_frame_ms * 10_000;
+    // Opening a camera can take a few seconds, before the first frame's allowance.
+    const deadline = record.qpc100ns() + 2 * Capture.first_frame_ms * 10_000;
     while (true) {
         const state = blk: {
             c.state_lock.lock();
@@ -1026,10 +1095,10 @@ test "a webcam's capture starts, and stops at once" {
             },
         }
     }
-    // Frames come, through the encoder, within the first frame's allowance.
+    // Frames come, through the encoder.
     while (c.counts.encoded.load(.monotonic) < 5) {
         try std.testing.expect(c.isLive());
-        try std.testing.expect(record.qpc100ns() < deadline + Capture.first_frame_ms * 10_000);
+        try std.testing.expect(record.qpc100ns() < deadline);
         win32.Sleep(10);
     }
     // Stopping doesn't wait for the camera: it used to wait forever (a read that couldn't be
