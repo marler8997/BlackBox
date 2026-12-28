@@ -547,6 +547,7 @@ fn capture(c: *Capture) error{Failed}!void {
         _ = s.Stop();
         _ = s.IUnknown.Release();
     };
+    var last_qpc = record.qpc100ns();
     try c.check(client.Start(), "Starting");
     defer _ = client.Stop();
     // A format sampleType knows, so audioFormat does too.
@@ -582,6 +583,15 @@ fn capture(c: *Capture) error{Failed}!void {
             var device_position: u64 = undefined;
             var qpc: u64 = undefined;
             try c.check(capture_client.GetBuffer(&data, &frames, &flags, &device_position, &qpc), "Reading");
+            const timestamp_error = flags & @as(u32, @bitCast(win32.AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) != 0;
+            if (!timestamp_error) {
+                const read_qpc = record.qpc100ns();
+                // Used, it would ruin the track. No device we've seen does this: if one does, its
+                // times could be corrected instead.
+                if (timeIsWrong(qpc, last_qpc, read_qpc))
+                    return c.fail("The {s}'s clock is wrong, by about {d} ms", .{ c.endpoint.noun(), @divTrunc(@as(i128, qpc) - read_qpc, hns_per_ms) });
+                last_qpc = qpc;
+            }
             // TODO: show lost audio on the track (recording.json counts it: gaps, gap_frames).
             const silent = flags & @as(u32, @bitCast(win32.AUDCLNT_BUFFERFLAGS_SILENT)) != 0;
             const bytes: ?[]const u8 = if (silent) null else @as([*]const u8, @ptrCast(data.?))[0 .. @as(usize, frames) * f.nBlockAlign];
@@ -590,7 +600,7 @@ fn capture(c: *Capture) error{Failed}!void {
                 c.recorder_lock.lock();
                 defer c.recorder_lock.unlock();
                 if (c.recorder) |r| r.push(bytes, frames, device_position, qpc, .{
-                    .timestamp_error = flags & @as(u32, @bitCast(win32.AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) != 0,
+                    .timestamp_error = timestamp_error,
                     .discontinuity = flags & @as(u32, @bitCast(win32.AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) != 0,
                 });
             }
@@ -600,6 +610,30 @@ fn capture(c: *Capture) error{Failed}!void {
 }
 
 const hns_per_ms = 10_000;
+
+/// Whether a packet's time can't be right. `last_qpc` is the packet before's, or when the capture
+/// started. Being read late is fine, however late: Windows keeps the oldest second of what wasn't
+/// read.
+fn timeIsWrong(qpc: u64, last_qpc: u64, read_qpc: u64) bool {
+    // wcap allows as much. The 17 devices measured were within 40 ms (outputs' times are ahead:
+    // they're when the audio plays).
+    const max_error = 500 * hns_per_ms;
+    return qpc +| max_error < last_qpc or qpc > read_qpc + max_error;
+}
+
+test timeIsWrong {
+    const ms = hns_per_ms;
+    const now = 3600 * 1000 * ms;
+    try std.testing.expect(!timeIsWrong(now - 10 * ms, now - 20 * ms, now));
+    // An output's.
+    try std.testing.expect(!timeIsWrong(now + 40 * ms, now + 30 * ms, now));
+    // Read late.
+    try std.testing.expect(!timeIsWrong(now - 2500 * ms, now - 2510 * ms, now));
+    try std.testing.expect(timeIsWrong(now + 600 * ms, now - 20 * ms, now));
+    try std.testing.expect(timeIsWrong(now - 600 * ms, now - 20 * ms, now));
+    try std.testing.expect(timeIsWrong(0, now - 20 * ms, now));
+    try std.testing.expect(timeIsWrong(std.math.maxInt(u64), now - 20 * ms, now));
+}
 
 /// Starts a stream of silence into the output, which keeps its loopback capture delivering
 /// packets while nothing else plays. One buffer of silence, then it runs dry: the stream stays
