@@ -95,6 +95,18 @@ fn recover(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !u8 {
             return 1;
         },
         .nothing_to_recover => try print(io, .stdout(), "{s}: nothing to recover (no checkpoint or journal)\n", .{dir}),
+        .incomplete => {
+            try print(io, .stderr(), "{s}: not everything could be finished. Its journal is kept: run this again to retry.\n", .{dir});
+            return 1;
+        },
+        .path_too_long => {
+            try print(io, .stderr(), "{s}: the folder's path is too long, at most {d} characters work: move it to a shorter one\n", .{ dir, record.max_dir });
+            return 1;
+        },
+        .failed => |f| {
+            try print(io, .stderr(), "{s}: {s} the folder failed, error {d}\n", .{ dir, f.action, f.err });
+            return 1;
+        },
         .busy => {
             try print(io, .stderr(), "{s}: it's being recorded or recovered right now\n", .{dir});
             return 1;

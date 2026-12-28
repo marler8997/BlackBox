@@ -586,7 +586,10 @@ const State = struct {
     settings: Settings = .{},
     capture_exclusion: CaptureExclusion = .ok,
     mode: Mode = .idle,
+    /// Why the last recording stopped, or didn't start.
     recording_error: ?Message = null,
+    /// See setProblem.
+    problem: ?Message = null,
     recording_elapsed_ms: ?u64 = null,
     disk: Disk = .{},
     /// What's being recorded, in the order added.
@@ -1422,6 +1425,7 @@ fn primaryAction() bool {
     };
     if (state.mode == .recording) {
         state.recording_error = null;
+        state.problem = null;
         for (state.sources.items) |*src| src.record_error = null;
     }
     return true;
@@ -1435,7 +1439,7 @@ pub fn isRecording() bool {
 
 /// Quit was asked for while recording, or while a recording's files are still being finished:
 /// recording stops, nothing new can start, and the top bar says the window closes once the
-/// files are done (the platform closes it then, if it's still closing: see recordingProblem).
+/// files are done (the platform closes it then, if it's still closing: see setProblem).
 pub fn closeWhenFinished() void {
     // Again (the window closed again, while closing): how much is left stays.
     if (state.mode != .closing) state.mode = .{ .closing = null };
@@ -1446,19 +1450,19 @@ pub fn isClosing() bool {
 }
 
 /// The recording as a whole couldn't start or continue: it stops, and the message shows in
-/// the top bar until the next one. While closing, it stops closing too (see recordingProblem).
+/// the top bar until the next one. While closing, it stops closing too (see setProblem).
 pub fn recordingFailed(message: Message) void {
     state.mode = .idle;
     state.recording_error = message;
 }
 
-/// A problem with a recording that stopped nothing (its progress couldn't be saved, or one
-/// being finished failed): shown in the top bar like a failure, until the next recording.
-/// While closing, it stops closing: the window stays, so the problem is seen, not closed
-/// over; quitting again closes it.
-pub fn recordingProblem(message: Message) void {
+/// A problem that stopped nothing (a recording's progress couldn't be saved, or one being
+/// finished failed): shown under the top bar, until the next one or the next recording. While
+/// closing, it stops closing: the window stays, so the problem is seen, not closed over;
+/// quitting again closes it.
+pub fn setProblem(message: Message) void {
     if (state.mode == .closing) state.mode = .idle;
-    state.recording_error = message;
+    state.problem = message;
 }
 
 /// How long the recording has been going, set by the platform before painting; null when not
@@ -1540,10 +1544,10 @@ pub fn paint(p: anytype, width: i32, height: i32, dpi: u32) void {
     top += bar_h + gap;
 
     var warning_buf: [256]u8 = undefined;
-    if (captureWarning(&warning_buf)) |warning| {
+    for (warnings(&warning_buf)) |maybe_warning| if (maybe_warning) |warning| {
         p.text(warning, line(left, right, top, s.px(warning_px)), .normal, color.amber, .left);
         top += s.px(warning_px) + gap;
-    }
+    };
 
     if (state.settings.collapsed) {
         // Nothing below is painted, so nothing below can be clicked.
@@ -1560,12 +1564,20 @@ const bar_px = 36;
 const warning_px = 24;
 
 /// The client height the platform should give a collapsed window: just the controls, and the
-/// capture warning if there is one, since it must stay visible.
+/// warnings if there are any, since they must stay visible.
 pub fn collapsedHeight(dpi: u32) i32 {
     const s: Scale = .{ .dpi = dpi };
     var buf: [256]u8 = undefined;
-    const warning: i32 = if (captureWarning(&buf) != null) s.px(warning_px) + s.px(8) else 0;
-    return 2 * s.px(margin_px) + s.px(bar_px) + warning;
+    var height = 2 * s.px(margin_px) + s.px(bar_px);
+    for (warnings(&buf)) |warning| if (warning != null) {
+        height += s.px(warning_px) + s.px(8);
+    };
+    return height;
+}
+
+/// The lines under the top bar.
+fn warnings(buf: []u8) [2]?[]const u8 {
+    return .{ if (state.problem) |*m| m.slice() else null, captureWarning(buf) };
 }
 
 fn captureWarning(buf: []u8) ?[]const u8 {
@@ -2684,11 +2696,33 @@ test "quitting while recording stops it, and says the window closes once it's fi
     testClick(state.button);
     try std.testing.expect(!isRecording());
     // A problem finishing the files: it shows, and closing stops, so it isn't closed over.
-    recordingProblem(.init("Writing the recording file failed: the disk is full", .{}));
+    setProblem(.init("Writing the recording file failed: the disk is full", .{}));
     try std.testing.expect(!isClosing() and !isRecording());
     testPaint(&p);
     try p.expectText("Writing the recording file failed: the disk is full");
     try std.testing.expect(p.find(closing_text) == null);
+}
+
+test "a problem doesn't replace why the recording stopped, until the next recording" {
+    init(std.testing.allocator);
+    defer deinit();
+    var p: TestPainter = .{};
+    addSource(.microphone, try testDevice("Mic", .microphone));
+    testPaint(&p);
+    testClick(state.button);
+    const height = collapsedHeight(96);
+    recordingFailed(.init("the disk is full", .{}));
+    setProblem(.init("saving failed, error 112", .{}));
+    try std.testing.expectEqual(height + 24 + 8, collapsedHeight(96));
+    testPaint(&p);
+    try p.expectText("the disk is full");
+    try p.expectText("saving failed, error 112");
+    testClick(state.button);
+    try std.testing.expect(isRecording());
+    testPaint(&p);
+    try std.testing.expect(p.find("the disk is full") == null);
+    try std.testing.expect(p.find("saving failed, error 112") == null);
+    try std.testing.expectEqual(height, collapsedHeight(96));
 }
 
 test "while closing, Quit is Force Quit, with a note saying what's left and what it does" {

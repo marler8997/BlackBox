@@ -25,9 +25,9 @@
 //! complete on the disk before the checkpoint and journal go. A recovery finishes the files
 //! from the last checkpoint and the journal after it.
 
-/// Posted to the window when part of a recording fails, or has a problem. wparam is the
-/// source id, or 0 for the recording as a whole; lparam is the *Recording (there may be one
-/// being finished besides the one recording). See Recording.failure.
+/// Posted to the window when part of a recording fails, or has a problem. wparam is which
+/// (see Recording.failure); lparam is the *Recording (there may be one being finished besides
+/// the one recording).
 pub const failed_msg = win32.WM_APP + 3;
 /// Posted to the window when a stopped recording's files are complete. lparam is the
 /// *Recording, to destroy.
@@ -91,8 +91,14 @@ const AudioPool = struct {
         return granularity << @intCast(class);
     }
 
-    /// Memory of `class`'s size: a spare, or newly allocated. Null at the pool's limit.
-    fn get(p: *AudioPool, class: u8) ?[*]align(std.heap.page_size_min) u8 {
+    const Error = error{
+        AtLimit,
+        /// Windows had no memory: `err` says why.
+        Failed,
+    };
+
+    /// Memory of `class`'s size: a spare, or newly allocated.
+    fn get(p: *AudioPool, class: u8, err: *win32.WIN32_ERROR) Error![*]align(std.heap.page_size_min) u8 {
         p.lock.lock();
         defer p.lock.unlock();
         const c = &p.classes[class];
@@ -103,9 +109,11 @@ const AudioPool = struct {
             return @ptrCast(@alignCast(s));
         }
         const size = classSize(class);
-        if (p.allocated + size > pool_max_bytes) return null;
-        const mem = win32.VirtualAlloc(null, size, .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse
-            win32.panicWin32("VirtualAlloc(recording ring)", win32.GetLastError());
+        if (p.allocated + size > pool_max_bytes) return error.AtLimit;
+        const mem = win32.VirtualAlloc(null, size, .{ .COMMIT = 1, .RESERVE = 1 }, .{ .PAGE_READWRITE = 1 }) orelse {
+            err.* = win32.GetLastError();
+            return error.Failed;
+        };
         p.allocated += size;
         c.in_use += 1;
         return @ptrCast(@alignCast(mem));
@@ -163,8 +171,8 @@ const Ring = struct {
         std.debug.assert(@sizeOf(Ring) <= header_size);
     }
 
-    fn create(pool: *AudioPool, class: u8) ?*Ring {
-        const mem = pool.get(class) orelse return null;
+    fn create(pool: *AudioPool, class: u8, err: *win32.WIN32_ERROR) AudioPool.Error!*Ring {
+        const mem = try pool.get(class, err);
         const r: *Ring = @ptrCast(mem);
         r.* = .{ .class = class };
         return r;
@@ -243,21 +251,25 @@ pub const Input = struct {
 /// takes it whole.
 pub const Problem = union(enum) {
     // The recording stops:
-    /// The writer fell behind and no more ring memory could be had.
-    out_of_memory,
-    /// The writer fell behind past what a ring can hold.
+    /// Its threads couldn't be set up.
+    thread_setup: struct { function: []const u8, err: u32 },
+    /// Windows had no memory for a ring.
+    ring_alloc: u32,
+    /// The writer fell behind past what a ring, or the pool, can hold.
     disk_too_slow,
     disk_full,
     /// Writing, or flushing, the journal failed (a Windows error).
     journal_write: u32,
     journal_flush: u32,
     /// Making the next journal file failed.
-    next_journal: anyerror,
+    next_journal: u32,
     // The recording carries on:
     /// Saving progress (checkpoint.bin) failed: the journal grows until it works.
     checkpoint_save: u32,
     /// A file that's done with couldn't be deleted (a recovery can tidy it up).
     delete_file: struct { file: DoneFile, err: u32 },
+    /// A track's file couldn't be finished, so the journal was kept (see Compressor.retryable).
+    kept_journal,
     // A track:
     track_file: FileProblem,
     /// A video track's frames couldn't be stored, from `frame` on (if it was a frame).
@@ -269,12 +281,13 @@ pub const Problem = union(enum) {
 
     pub fn format(p: Problem, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (p) {
-            .out_of_memory => try w.writeAll("Recording stopped: out of recording memory"),
+            .thread_setup => |t| try w.print("Recording stopped: {s} failed, error {d}", .{ t.function, t.err }),
+            .ring_alloc => |err| try w.print("Recording stopped: getting memory for it failed, error {d}", .{err}),
             .disk_too_slow => try w.writeAll("Recording stopped: the disk couldn't keep up"),
             .disk_full => try w.writeAll("Recording stopped: the disk is full"),
             .journal_write => |err| try w.print("Recording stopped: writing the journal failed, error {d}", .{err}),
             .journal_flush => |err| try w.print("Recording stopped: flushing the journal failed, error {d}", .{err}),
-            .next_journal => |err| try w.print("Recording stopped: creating the next journal file failed: {t}", .{err}),
+            .next_journal => |err| try w.print("Recording stopped: creating the next journal file failed, error {d}", .{err}),
             .checkpoint_save => |err| try w.print("Saving the recording's progress failed, error {d}", .{err}),
             .delete_file => |d| switch (d.file) {
                 .checkpoint => try w.print("Deleting checkpoint.bin failed, error {d}", .{d.err}),
@@ -283,6 +296,7 @@ pub const Problem = union(enum) {
                 .journal_list => try w.print("Listing the journal files failed, error {d}", .{d.err}),
                 .video => |id| try w.print("Deleting track {d}'s empty video file failed, error {d}", .{ id, d.err }),
             },
+            .kept_journal => try w.writeAll("Part of the recording couldn't be finished. \"blackbox recover\" with its folder tries again"),
             .track_file => |f| try f.format(w),
             .video_mux => |v| {
                 try w.writeAll(FileProblem.muxText(v.err));
@@ -302,6 +316,12 @@ pub const FileProblem = struct {
 
     /// mux: the encoder's frames couldn't be put in the MP4; `err` is a MuxError.
     pub const Action = enum(u8) { create = 1, write, finish, recover, mux };
+
+    /// Whether finishing the file again from the journal could work. Not when it's the frames
+    /// that are the trouble, or the file isn't there or isn't the one the checkpoint knew.
+    fn retryable(f: FileProblem) bool {
+        return f.action != .mux and f.err != @backingInt(win32.ERROR_FILE_NOT_FOUND) and f.err != @backingInt(win32.ERROR_INVALID_DATA);
+    }
 
     pub const MuxError = enum(u32) { bad_stream = 1, bad_sps, out_of_order, no_keyframe, bad_timing, _ };
 
@@ -357,6 +377,7 @@ pub const Corruption = union(enum) {
     track_start_size: struct { track: u32, bytes: u32 },
     track_format: struct { track: u32, sample: u8, channels: u8, rate: u32, block_align: u16 },
     track_names: struct { track: u32 },
+    track_path: struct { track: u32 },
     track_reuse: struct { track: u32 },
     video_track_format: struct { track: u32 },
     video_after_end: struct { track: u32 },
@@ -392,6 +413,7 @@ pub const Corruption = union(enum) {
             .track_start_size => |t| try w.print("journal: track {d}'s start is {d} bytes", .{ t.track, t.bytes }),
             .track_format => |t| try w.print("track {d} has sample type {d}, {d} channels at {d} Hz, {d} bytes a frame", .{ t.track, t.sample, t.channels, t.rate, t.block_align }),
             .track_names => |t| try w.print("track {d}'s device or file name isn't one", .{t.track}),
+            .track_path => |t| try w.print("track {d}'s file would have a longer path than Windows allows, move the folder to a shorter one", .{t.track}),
             .track_reuse => |t| try w.print("journal: track {d} carries on a file that isn't an ended track of its format", .{t.track}),
             .video_track_format => |t| try w.print("journal: video track {d}'s start isn't one", .{t.track}),
             .video_after_end => |t| try w.print("journal: video for track {d} after it ended", .{t.track}),
@@ -505,44 +527,80 @@ pub const Recording = struct {
     /// couldn't, for the user.
     pub fn create(hwnd: win32.HWND, rec_dir: []const u16) union(enum) { ok: *Recording, failed: bb.Message } {
         AudioPool.init();
+        const stop_event = win32.CreateEventW(null, 1, 0, null) orelse
+            return .{ .failed = .init("Couldn't create the recording's stop event, error {d}", .{@backingInt(win32.GetLastError())}) };
+        const compressor_event = win32.CreateEventW(null, 0, 0, null) orelse {
+            const err = win32.GetLastError();
+            win32.closeHandle(stop_event);
+            return .{ .failed = .init("Couldn't create the recording's compressor event, error {d}", .{@backingInt(err)}) };
+        };
         const r = global_gpa.create(Recording) catch @panic("out of memory");
         r.* = .{
-            .hwnd = hwnd,
+            // Set once there's a recording for the window to get messages about.
+            .hwnd = null,
             .dir = undefined,
             .started = undefined,
             .start_qpc = qpc100ns(),
-            .stop_event = win32.CreateEventW(null, 1, 0, null) orelse win32.panicWin32("CreateEvent", win32.GetLastError()),
-            .compressor_event = win32.CreateEventW(null, 0, 0, null) orelse win32.panicWin32("CreateEvent", win32.GetLastError()),
+            .stop_event = stop_event,
+            .compressor_event = compressor_event,
             .segment = undefined,
             .lock_file = undefined,
         };
         win32.GetLocalTime(&r.started);
-        const fail_message: bb.Message = blk: {
-            r.dir = createDir(r.allocator(), rec_dir, r.started) catch |e|
-                break :blk .init("Couldn't create a folder for the recording: {t}", .{e});
-            r.lock_file = lockRecording(r.dir) orelse {
-                // Before anything else can change it.
-                const err = win32.GetLastError();
-                removeEmptyDir(r.dir);
-                r.allocator().free(r.dir);
-                break :blk .init("Couldn't lock the recording's folder, error {d}", .{@backingInt(err)});
-            };
-            r.segment = r.openSegment(0, journal_initial_capacity, 0) catch |e| {
-                // The lock file goes with its handle, leaving the folder empty.
-                win32.closeHandle(r.lock_file);
-                removeEmptyDir(r.dir);
-                r.allocator().free(r.dir);
-                break :blk .init("Couldn't create the recording's journal: {t}", .{e});
-            };
-            r.writer_thread = std.Thread.spawn(.{}, writerMain, .{r}) catch |e| std.debug.panic("spawning the recording writer failed: {t}", .{e});
-            r.compressor_thread = std.Thread.spawn(.{}, compressorMain, .{r}) catch |e| std.debug.panic("spawning the recording compressor failed: {t}", .{e});
-            return .{ .ok = r };
-        };
+        const failed = r.start(hwnd, rec_dir) orelse return .{ .ok = r };
         win32.closeHandle(r.stop_event);
         win32.closeHandle(r.compressor_event);
-        if (builtin.mode == .debug) _ = r.debug_allocator.deinit();
+        r.failures.deinit(r.allocator());
+        if (builtin.mode == .debug and r.debug_allocator.deinit() == .leak) std.debug.panic("a recording that didn't start leaked memory", .{});
         global_gpa.destroy(r);
-        return .{ .failed = fail_message };
+        return .{ .failed = failed };
+    }
+
+    /// Null once it's recording. Otherwise why it isn't, with its folder removed again.
+    fn start(r: *Recording, hwnd: win32.HWND, rec_dir: []const u16) ?bb.Message {
+        if (rec_dir.len + 1 + max_dir_name > max_dir)
+            return .init("Couldn't start recording: the recordings folder's path is too long, {d} characters", .{rec_dir.len});
+        var err: win32.WIN32_ERROR = undefined;
+        r.dir = createDir(r.allocator(), rec_dir, r.started, &err) catch
+            return .init("Couldn't create a folder for the recording, error {d}", .{@backingInt(err)});
+        var message: bb.Message = blk: {
+            r.lock_file = lockRecording(r.dir, &err) catch
+                break :blk .init("Couldn't lock the recording's folder, error {d}", .{@backingInt(err)});
+            const failed = r.startThreads(hwnd) orelse return null;
+            // Deletes it.
+            win32.closeHandle(r.lock_file);
+            break :blk failed;
+        };
+        defer r.allocator().free(r.dir);
+        const remove_err: ?win32.WIN32_ERROR = if (0 == win32.RemoveDirectoryW(r.dir)) win32.GetLastError() else null;
+        for (r.failures.items) |f| message = .init("{s}. {f}", .{ message.slice(), f.problem });
+        if (remove_err) |e| message = .init("{s}. Removing its folder failed, error {d}", .{ message.slice(), @backingInt(e) });
+        return message;
+    }
+
+    /// Null once they're running. Otherwise why they aren't, with the journal deleted again.
+    fn startThreads(r: *Recording, hwnd: win32.HWND) ?bb.Message {
+        var err: win32.WIN32_ERROR = undefined;
+        r.segment = r.openSegment(0, journal_initial_capacity, 0, &err) catch
+            return .init("Couldn't create the recording's journal, error {d}", .{@backingInt(err)});
+        r.writer_thread = std.Thread.spawn(.{}, writerMain, .{r}) catch |e| {
+            win32.closeHandle(r.segment);
+            r.deleteJournalFile(0);
+            return .init("Couldn't start the recording's writer thread: {t}", .{e});
+        };
+        r.compressor_thread = std.Thread.spawn(.{}, compressorMain, .{r}) catch |e| {
+            r.stop();
+            // It closes the journal.
+            r.writer_thread.?.join();
+            r.deleteJournalFile(0);
+            return .init("Couldn't start the recording's compressor thread: {t}", .{e});
+        };
+        // Only now, or a message could outlive a recording that didn't start.
+        r.failures_lock.lock();
+        defer r.failures_lock.unlock();
+        r.hwnd = hwnd;
+        for (0..r.failures.items.len) |i| r.postFailure(hwnd, i);
+        return null;
     }
 
     /// Journal bytes the compressor has yet to read: how much finishing the files has left
@@ -581,13 +639,14 @@ pub const Recording = struct {
             }) catch @panic("out of memory");
             break :blk name;
         };
-        const ring = Ring.create(&r.pool, 0) orelse {
+        var err: win32.WIN32_ERROR = undefined;
+        const ring = Ring.create(&r.pool, 0, &err) catch |e| {
             // Not started after all: the entry is free for the source to try again later, or
             // for the device's next track.
             for (r.added.items) |*a| if (a.id == id) {
                 a.closed = true;
             };
-            r.fail(id, .out_of_memory);
+            r.fail(id, ringProblem(e, err));
             return null;
         };
         const tw = gpa.create(AudioPoolSource) catch @panic("out of memory");
@@ -641,17 +700,11 @@ pub const Recording = struct {
         global_gpa.destroy(r);
     }
 
-    /// The latest failure for a source (or 0, the whole recording), for the window's thread
-    /// after failed_msg.
-    pub fn failure(r: *Recording, id: u32) ?Failure {
+    /// The one a failed_msg is about, for the window's thread.
+    pub fn failure(r: *Recording, index: usize) Failure {
         r.failures_lock.lock();
         defer r.failures_lock.unlock();
-        var i = r.failures.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (r.failures.items[i].id == id) return r.failures.items[i];
-        }
-        return null;
+        return r.failures.items[index];
     }
 
     /// Something stopped: the track (or with id 0, the recording).
@@ -665,13 +718,15 @@ pub const Recording = struct {
     }
 
     fn report(r: *Recording, f: Failure) void {
-        {
-            r.failures_lock.lock();
-            defer r.failures_lock.unlock();
-            r.failures.append(r.allocator(), f) catch @panic("out of memory");
-        }
+        r.failures_lock.lock();
+        defer r.failures_lock.unlock();
+        r.failures.append(r.allocator(), f) catch @panic("out of memory");
+        if (r.hwnd) |hwnd| r.postFailure(hwnd, r.failures.items.len - 1);
+    }
+
+    fn postFailure(r: *Recording, hwnd: win32.HWND, index: usize) void {
         // Which recording: there may be one being finished besides the one being recorded.
-        if (r.hwnd) |hwnd| if (0 == win32.PostMessageW(hwnd, failed_msg, f.id, @bitCast(@intFromPtr(r))))
+        if (0 == win32.PostMessageW(hwnd, failed_msg, index, @bitCast(@intFromPtr(r))))
             win32.panicWin32("PostMessage(recording failed)", win32.GetLastError());
     }
 
@@ -679,7 +734,8 @@ pub const Recording = struct {
     /// the recording. Allocated.
     fn uniqueFileName(r: *Recording, name: []const u8, ext: []const u8) []const u8 {
         var safe_buf: [128]u8 = undefined;
-        const cut = truncateUtf8(name, safe_buf.len);
+        const suffix_max = " (4294967295).flac".len;
+        const cut = truncateUtf8(name, @min(safe_buf.len, max_path - r.dir.len - 1 - suffix_max));
         for (safe_buf[0..cut.len], cut) |*o, ch| o.* = switch (ch) {
             0...31, '<', '>', ':', '"', '/', '\\', '|', '?', '*' => '_',
             else => ch,
@@ -688,7 +744,7 @@ pub const Recording = struct {
         const base = std.mem.trimEnd(u8, safe_buf[0..cut.len], ". ");
         var n: u32 = 1;
         while (true) : (n += 1) {
-            var candidate_buf: [safe_buf.len + 32]u8 = undefined;
+            var candidate_buf: [safe_buf.len + suffix_max]u8 = undefined;
             const candidate = if (n == 1)
                 std.fmt.bufPrint(&candidate_buf, "{s}{s}", .{ base, ext }) catch unreachable
             else
@@ -707,15 +763,18 @@ pub const Recording = struct {
 
     /// Creates journal file `index` with its header, its data area allocated up front: the
     /// file doesn't grow (or fragment) as it's written.
-    fn openSegment(r: *Recording, index: u32, capacity: u64, first_seq: u64) error{ AccessDenied, DiskFull, Unexpected }!win32.HANDLE {
+    fn openSegment(r: *Recording, index: u32, capacity: u64, first_seq: u64, err: *win32.WIN32_ERROR) error{Failed}!win32.HANDLE {
         var path_buf: PathBuf = undefined;
         const path = r.segmentPath(&path_buf, index);
         // Shared for the compressor to read and delete.
         const h = win32.CreateFileW(path, .{ .FILE_WRITE_DATA = 1 }, .{ .READ = 1, .WRITE = 1, .DELETE = 1 }, null, .CREATE_NEW, .{ .FILE_ATTRIBUTE_NORMAL = 1 }, null);
-        if (h == win32.INVALID_HANDLE_VALUE) return fileError();
+        if (h == win32.INVALID_HANDLE_VALUE) {
+            err.* = win32.GetLastError();
+            return error.Failed;
+        }
         errdefer {
             win32.closeHandle(h);
-            _ = win32.DeleteFileW(path);
+            r.deleteJournalFile(index);
         }
         const header: journal.FileHeader = .{
             .index = index,
@@ -724,10 +783,24 @@ pub const Recording = struct {
             .start_qpc = r.start_qpc,
             .started = timeWords(r.started),
         };
-        if (!writeAt(h, 0, std.mem.asBytes(&header))) return fileError();
-        if (0 == win32.SetFilePointerEx(h, .{ .QuadPart = @intCast(journal.FileHeader.data_start + capacity) }, null, win32.FILE_BEGIN) or
-            0 == win32.SetEndOfFile(h)) return fileError();
+        if (!writeAt(h, 0, std.mem.asBytes(&header)) or
+            0 == win32.SetFilePointerEx(h, .{ .QuadPart = @intCast(journal.FileHeader.data_start + capacity) }, null, win32.FILE_BEGIN) or
+            0 == win32.SetEndOfFile(h))
+        {
+            err.* = win32.GetLastError();
+            return error.Failed;
+        }
         return h;
+    }
+
+    /// Deletes journal file `index`, if it's there. One that can't be is reported: a recovery
+    /// can tidy it up later.
+    fn deleteJournalFile(r: *Recording, index: u32) void {
+        var path_buf: PathBuf = undefined;
+        if (0 == win32.DeleteFileW(r.segmentPath(&path_buf, index))) switch (win32.GetLastError()) {
+            .ERROR_FILE_NOT_FOUND => {},
+            else => |err| r.warn(.{ .delete_file = .{ .file = .{ .journal = index }, .err = @backingInt(err) } }),
+        };
     }
 };
 
@@ -796,10 +869,11 @@ pub const AudioPoolSource = struct {
             // linked after this one for the writer to carry on with.
             var class = ring.class + 1;
             while (class < AudioPool.class_count and AudioPool.classSize(class) - Ring.header_size < need) class += 1;
-            const bigger = if (class < AudioPool.class_count) Ring.create(&tw.recording.pool, class) else null;
-            ring = bigger orelse {
+            var err: win32.WIN32_ERROR = undefined;
+            const bigger = if (class < AudioPool.class_count) Ring.create(&tw.recording.pool, class, &err) else error.AtLimit;
+            ring = bigger catch |e| {
                 tw.failed = true;
-                tw.recording.fail(tw.id, .disk_too_slow);
+                tw.recording.fail(tw.id, ringProblem(e, err));
                 return;
             };
             tw.ring.next.store(ring, .release);
@@ -843,18 +917,32 @@ pub const AudioPoolSource = struct {
     pub const CloseReason = enum { gone, recording_end };
 };
 
+fn ringProblem(e: AudioPool.Error, err: win32.WIN32_ERROR) Problem {
+    return switch (e) {
+        error.AtLimit => .disk_too_slow,
+        error.Failed => .{ .ring_alloc = @backingInt(err) },
+    };
+}
+
+/// The calling thread's priority, and room to report a stack overflow. If either fails the
+/// window stops the recording, and what's recorded until then is still finished.
+fn setUpThread(r: *Recording, priority: win32.THREAD_PRIORITY) void {
+    var guarantee: u32 = wintrace.stack_guarantee;
+    if (0 == wintrace.SetThreadStackGuarantee(&guarantee))
+        r.fail(0, .{ .thread_setup = .{ .function = "SetThreadStackGuarantee", .err = @backingInt(win32.GetLastError()) } });
+    if (0 == win32.SetThreadPriority(win32.GetCurrentThread(), priority))
+        r.fail(0, .{ .thread_setup = .{ .function = "SetThreadPriority", .err = @backingInt(win32.GetLastError()) } });
+}
+
 // ---------------------------------------------------------------------------
 // Writer
 // ---------------------------------------------------------------------------
 
 fn writerMain(r: *Recording) void {
-    var guarantee: u32 = wintrace.stack_guarantee;
-    if (0 == wintrace.SetThreadStackGuarantee(&guarantee)) win32.panicWin32("SetThreadStackGuarantee", win32.GetLastError());
     // Above whatever else is busy (a game's threads): if this falls behind, the capture rings
     // fill and audio is lost. It mostly waits on the disk, so it costs little. Still below
     // the capture threads (MMCSS), which must never wait for it.
-    if (0 == win32.SetThreadPriority(win32.GetCurrentThread(), win32.THREAD_PRIORITY_HIGHEST))
-        win32.panicWin32("SetThreadPriority(writer)", win32.GetLastError());
+    setUpThread(r, win32.THREAD_PRIORITY_HIGHEST);
     r.last_flush_qpc = qpc100ns();
     const gpa = r.allocator();
     // The sources, copied out of the pool's list each pass: the disk work is done without its
@@ -1058,16 +1146,27 @@ fn freeSpace(r: *Recording) u64 {
 /// Ends the journal file and continues in a new one at least twice the size. Returns false if
 /// that failed (reported).
 fn nextSegment(r: *Recording, need: u64) bool {
-    writeRaw(r, .{ .len = 0, .track = 0, .seq = 0, .kind = .segment_end }, &.{});
-    flushSegment(r);
-    if (r.write_failed) return false;
     var capacity = r.segment_capacity * 2;
     while (capacity < need + 2 * @sizeOf(journal.Header)) capacity *= 2;
-    const next = r.openSegment(r.segment_index + 1, capacity, r.journal_seq) catch |e| {
+    var err: win32.WIN32_ERROR = undefined;
+    // Made before this file's segment_end, which sends the compressor to it.
+    const next = r.openSegment(r.segment_index + 1, capacity, r.journal_seq + 1, &err) catch {
+        // What's written still goes in the files.
+        flushSegment(r);
         r.write_failed = true;
-        r.fail(0, .{ .next_journal = e });
+        r.fail(0, switch (err) {
+            .ERROR_DISK_FULL, .ERROR_HANDLE_DISK_FULL => .disk_full,
+            else => .{ .next_journal = @backingInt(err) },
+        });
         return false;
     };
+    writeRaw(r, .{ .len = 0, .track = 0, .seq = 0, .kind = .segment_end }, &.{});
+    flushSegment(r);
+    if (r.write_failed) {
+        win32.closeHandle(next);
+        r.deleteJournalFile(r.segment_index + 1);
+        return false;
+    }
     win32.closeHandle(r.segment);
     r.segment = next;
     r.segment_index += 1;
@@ -1195,14 +1294,6 @@ const HandleWriter = struct {
         }
     }
 };
-
-fn fileError() error{ AccessDenied, DiskFull, Unexpected } {
-    return switch (win32.GetLastError()) {
-        .ERROR_ACCESS_DENIED => error.AccessDenied,
-        .ERROR_DISK_FULL, .ERROR_HANDLE_DISK_FULL => error.DiskFull,
-        else => error.Unexpected,
-    };
-}
 
 /// Flushes the journal file to the disk, then lets the compressor have what was written:
 /// only now can its checkpoints depend on it (see Recording.progress).
@@ -1367,6 +1458,10 @@ const Compressor = struct {
     end_qpc: ?u64 = null,
     /// The last checkpoint failed (reported once, see checkpoint).
     checkpoint_failing: bool = false,
+    /// A track's file failed in a way another try could get past, and the last checkpoint
+    /// doesn't have it as failed: a recovery would finish it from there, so the checkpoint and
+    /// journal are kept.
+    retryable: bool = false,
     /// What's wrong with the journal or checkpoint, once something is (see Corrupt).
     problem: ?Corruption = null,
     /// The latest write_qpc of the chunks read: when the writer last wrote.
@@ -1406,11 +1501,8 @@ const Compressor = struct {
 };
 
 fn compressorMain(r: *Recording) void {
-    var guarantee: u32 = wintrace.stack_guarantee;
-    if (0 == wintrace.SetThreadStackGuarantee(&guarantee)) win32.panicWin32("SetThreadStackGuarantee", win32.GetLastError());
     // Lower CPU, disk and memory priority: it must never compete with capturing or writing.
-    if (0 == win32.SetThreadPriority(win32.GetCurrentThread(), win32.THREAD_MODE_BACKGROUND_BEGIN))
-        win32.panicWin32("SetThreadPriority(background)", win32.GetLastError());
+    setUpThread(r, win32.THREAD_MODE_BACKGROUND_BEGIN);
 
     const gpa = r.allocator();
     // 66 KB: on this thread's stack (std.Thread's default, 16 MB).
@@ -1495,10 +1587,16 @@ fn advance(c: *Compressor, progress: u64) Corrupt!Step {
 }
 
 /// The recording ended (or, recovering, its journal did): completes the files, then removes
-/// what recovery would have needed. See completeFiles and removeJournal for why in that order.
+/// what recovery would have needed, unless it still does. See completeFiles and removeJournal
+/// for why in that order.
 fn finish(c: *Compressor) Corrupt!void {
+    const r = c.recording;
     try completeFiles(c);
-    removeJournal(c);
+    if (!c.retryable) {
+        removeJournal(r);
+    } else if (!r.recovering) r.warn(.kept_journal);
+    freeTracks(c);
+    postFinished(r);
 }
 
 /// The files, finished and on the disk. Nothing is removed yet: until it all is, a power cut
@@ -1524,13 +1622,10 @@ fn completeFiles(c: *Compressor) Corrupt!void {
 /// so recovery finds no track; or it's whole, and recovery makes the same files again. The
 /// other way round would leave a checkpoint without its journal, and recovery would cut the
 /// finished files back to it.
-fn removeJournal(c: *Compressor) void {
-    const r = c.recording;
+fn removeJournal(r: *Recording) void {
     deleteIfExists(r, "checkpoint.bin", .checkpoint);
     deleteIfExists(r, "checkpoint.tmp", .checkpoint_tmp);
     deleteJournalFiles(r);
-    freeTracks(c);
-    postFinished(r);
 }
 
 /// The compressor can't go on (Compressor.problem says why): it stops where it is and removes
@@ -1600,7 +1695,7 @@ fn deleteJournalFiles(r: *Recording) void {
         .ERROR_FILE_NOT_FOUND => return,
         else => |e| return r.warn(.{ .delete_file = .{ .file = .journal_list, .err = @backingInt(e) } }),
     };
-    defer _ = win32.FindClose(find);
+    defer findClose(find);
     while (true) {
         var name_utf8: [3 * max_path]u8 = undefined;
         const n = std.unicode.wtf16LeToWtf8(&name_utf8, std.mem.sliceTo(&found.cFileName, 0));
@@ -1617,13 +1712,8 @@ fn deleteJournalFiles(r: *Recording) void {
     }
 }
 
-/// Deletes journal file `index`, if it's there. One that can't be is reported: a recovery can
-/// tidy it up later.
-fn deleteJournalFile(c: *Compressor, index: u32) void {
-    var path_buf: PathBuf = undefined;
-    const path = c.recording.segmentPath(&path_buf, index);
-    if (0 == win32.DeleteFileW(path) and win32.GetLastError() != .ERROR_FILE_NOT_FOUND)
-        c.recording.warn(.{ .delete_file = .{ .file = .{ .journal = index }, .err = @backingInt(win32.GetLastError()) } });
+fn findClose(find: win32.FindFileHandle) void {
+    if (0 == win32.FindClose(find)) win32.panicWin32("FindClose", win32.GetLastError());
 }
 
 fn deleteIfExists(r: *Recording, name: []const u8, file: Problem.DoneFile) void {
@@ -1637,12 +1727,19 @@ fn deleteIfExists(r: *Recording, name: []const u8, file: Problem.DoneFile) void 
 pub const Recovery = union(enum) {
     /// The files are finished, and the checkpoint and journal removed.
     finished,
+    /// A file couldn't be finished (it's in `failures`), but could be another time: the
+    /// checkpoint and journal are kept for it.
+    incomplete,
     /// No such folder.
     not_found,
     /// Nothing to finish: no checkpoint or journal in the folder.
     nothing_to_recover,
     /// Someone's working on it: it's being recorded, or recovered elsewhere.
     busy,
+    /// The folder's path leaves no room for the files' names (see max_dir).
+    path_too_long,
+    /// The folder couldn't be used.
+    failed: struct { action: []const u8, err: u32 },
     /// The checkpoint or journal is damaged: nothing was removed.
     corrupt: Corruption,
 };
@@ -1655,11 +1752,26 @@ pub fn recover(dir: [:0]const u16, failures: *std.ArrayList(Recording.Failure), 
 }
 
 /// recover, with tests' Compressor.test_after_checkpoint.
-fn recoverWith(dir: [:0]const u16, failures: *std.ArrayList(Recording.Failure), gpa: std.mem.Allocator, after_checkpoint: ?*const fn (*Compressor) void) Recovery {
+fn recoverWith(given_dir: [:0]const u16, failures: *std.ArrayList(Recording.Failure), gpa: std.mem.Allocator, after_checkpoint: ?*const fn (*Compressor) void) Recovery {
+    // Windows' limit is on the full path.
+    var dir_buf: PathBuf = undefined;
+    const dir_len = win32.GetFullPathNameW(given_dir, dir_buf.len + 1, &dir_buf, null);
+    if (dir_len == 0) return .{ .failed = .{ .action = "getting the full path of", .err = @backingInt(win32.GetLastError()) } };
+    if (dir_len > max_dir) return .path_too_long;
+    const dir = dir_buf[0..dir_len :0];
     const attributes = win32.GetFileAttributesW(dir);
-    if (attributes == win32.INVALID_FILE_ATTRIBUTES or attributes & @as(u32, @bitCast(win32.FILE_ATTRIBUTE_DIRECTORY)) == 0) return .not_found;
-    if (!unfinished(dir)) return .nothing_to_recover;
-    const lock = lockRecording(dir) orelse return .busy;
+    if (attributes == win32.INVALID_FILE_ATTRIBUTES) return switch (win32.GetLastError()) {
+        .ERROR_FILE_NOT_FOUND, .ERROR_PATH_NOT_FOUND => .not_found,
+        else => |e| .{ .failed = .{ .action = "opening", .err = @backingInt(e) } },
+    };
+    if (attributes & @as(u32, @bitCast(win32.FILE_ATTRIBUTE_DIRECTORY)) == 0) return .not_found;
+    var err: win32.WIN32_ERROR = undefined;
+    const has_journal = unfinished(dir, &err) catch return .{ .failed = .{ .action = "searching", .err = @backingInt(err) } };
+    if (!has_journal) return .nothing_to_recover;
+    const lock = lockRecording(dir, &err) catch return switch (err) {
+        .ERROR_SHARING_VIOLATION => .busy,
+        else => .{ .failed = .{ .action = "locking", .err = @backingInt(err) } },
+    };
     const r = global_gpa.create(Recording) catch @panic("out of memory");
     r.* = .{
         .hwnd = null,
@@ -1683,7 +1795,7 @@ fn recoverWith(dir: [:0]const u16, failures: *std.ArrayList(Recording.Failure), 
         .kernel = kernel,
         .test_after_checkpoint = after_checkpoint,
     };
-    const result: Recovery = if (recoverJournal(&c)) .finished else |e| switch (e) {
+    const result: Recovery = if (recoverJournal(&c)) (if (c.retryable) .incomplete else .finished) else |e| switch (e) {
         error.Corrupt => blk: {
             abandon(&c);
             break :blk .{ .corrupt = c.problem.? };
@@ -1705,15 +1817,17 @@ fn recoverJournal(c: *Compressor) Corrupt!void {
 }
 
 /// Whether a recording folder still has a checkpoint or journal: it wasn't finished.
-pub fn unfinished(dir: []const u16) bool {
+fn unfinished(dir: []const u16, err: *win32.WIN32_ERROR) error{Failed}!bool {
     for ([_][]const u8{ "journal-*.bbj", "checkpoint.bin" }) |name| {
         var pattern_buf: PathBuf = undefined;
         var found: win32.WIN32_FIND_DATAW = undefined;
         const find = win32.FindFirstFileW(joinPath(&pattern_buf, dir, name), &found);
         if (find != -1) {
-            _ = win32.FindClose(find);
+            findClose(find);
             return true;
         }
+        err.* = win32.GetLastError();
+        if (err.* != .ERROR_FILE_NOT_FOUND) return error.Failed;
     }
     return false;
 }
@@ -1854,6 +1968,8 @@ fn checkpoint(c: *Compressor) void {
         if (0 == win32.FlushFileBuffers(f))
             videoFailed(c, t, .write, @backingInt(win32.GetLastError()), null);
     }
+    // Recovering, the checkpoint a failed file could be finished from stays too.
+    if (c.recording.recovering and c.retryable) return;
     var replay: JournalPlace = .{ .segment_index = c.segment_index, .offset = c.offset, .seq = c.next_seq };
     for (c.tracks.items) |*t| if (t.aligner.head()) |p| if (p.source.seq < replay.seq) {
         replay = .{ .segment_index = @intCast(p.source.position >> 40), .offset = p.source.position & ((1 << 40) - 1), .seq = p.source.seq };
@@ -1862,43 +1978,44 @@ fn checkpoint(c: *Compressor) void {
         if (p.tag.place.seq < replay.seq) replay = p.tag.place;
     };
 
+    if (saveCheckpoint(c, replay)) |err| {
+        // The recording carries on: the writer keeps the journal until a checkpoint works (it
+        // grows instead). Said once, not every try.
+        if (!c.checkpoint_failing) r.warn(.{ .checkpoint_save = @backingInt(err) });
+        c.checkpoint_failing = true;
+        return;
+    }
+    if (c.test_after_checkpoint) |f| f(c);
+    c.retryable = false;
+    c.checkpoint_failing = false;
+    r.compressor_progress.store(replay.position(), .release);
+    while (c.oldest_segment < replay.segment_index) : (c.oldest_segment += 1) {
+        r.deleteJournalFile(c.oldest_segment);
+    }
+}
+
+/// Returns the Windows error, if it couldn't.
+fn saveCheckpoint(c: *Compressor, replay: JournalPlace) ?win32.WIN32_ERROR {
     var tmp_buf: PathBuf = undefined;
-    const tmp = joinPath(&tmp_buf, r.dir, "checkpoint.tmp");
-    var final_buf: PathBuf = undefined;
-    const final = joinPath(&final_buf, r.dir, "checkpoint.bin");
-    const ok = blk: {
+    const tmp = joinPath(&tmp_buf, c.recording.dir, "checkpoint.tmp");
+    {
         const file = win32.CreateFileW(tmp, .{ .FILE_WRITE_DATA = 1 }, .{}, null, .CREATE_ALWAYS, .{ .FILE_ATTRIBUTE_NORMAL = 1 }, null);
-        if (file == win32.INVALID_HANDLE_VALUE) break :blk false;
+        if (file == win32.INVALID_HANDLE_VALUE) return win32.GetLastError();
         defer win32.closeHandle(file);
         var buf: [64 * 1024]u8 = undefined;
         var hw: HandleWriter = .initCrc(file, &buf);
         // Then its checksum (CRC-32 of all of it), last, so a checkpoint that's damaged in any
         // way shows before anything in it is used.
-        writeCheckpoint(c, &hw.interface, replay) catch {
-            win32.SetLastError(hw.err.?);
-            break :blk false;
-        };
+        writeCheckpoint(c, &hw.interface, replay) catch return hw.err.?;
         var sum: [4]u8 = undefined;
         std.mem.writeInt(u32, &sum, hw.crc.?.final(), .little);
-        hw.writeAll(&sum) catch {
-            win32.SetLastError(hw.err.?);
-            break :blk false;
-        };
-        break :blk 0 != win32.FlushFileBuffers(file);
-    } and 0 != win32.MoveFileExW(tmp, final, .{ .REPLACE_EXISTING = 1, .WRITE_THROUGH = 1 });
-    if (ok) if (c.test_after_checkpoint) |f| f(c);
-    if (!ok) {
-        // The recording carries on: the writer keeps the journal until a checkpoint works (it
-        // grows instead). Said once, not every try.
-        if (!c.checkpoint_failing) r.warn(.{ .checkpoint_save = @backingInt(win32.GetLastError()) });
-        c.checkpoint_failing = true;
-        return;
+        hw.writeAll(&sum) catch return hw.err.?;
+        if (0 == win32.FlushFileBuffers(file)) return win32.GetLastError();
     }
-    c.checkpoint_failing = false;
-    r.compressor_progress.store(replay.position(), .release);
-    while (c.oldest_segment < replay.segment_index) : (c.oldest_segment += 1) {
-        deleteJournalFile(c, c.oldest_segment);
-    }
+    var final_buf: PathBuf = undefined;
+    const final = joinPath(&final_buf, c.recording.dir, "checkpoint.bin");
+    if (0 == win32.MoveFileExW(tmp, final, .{ .REPLACE_EXISTING = 1, .WRITE_THROUGH = 1 })) return win32.GetLastError();
+    return null;
 }
 
 fn writeCheckpoint(c: *Compressor, w: *std.Io.Writer, replay: JournalPlace) error{WriteFailed}!void {
@@ -2527,7 +2644,7 @@ fn checkTrackStart(c: *Compressor, id: u32, start: journal.TrackStart) Corrupt!v
         .i16 => 2,
         _ => return c.corrupt(trackFormat(id, start)),
     };
-    if (start.channels == 0 or start.rate == 0 or start.rate >= 1 << 20 or start.block_align != size * start.channels)
+    if (start.channels == 0 or start.channels > flac.max_channels or start.rate == 0 or start.rate >= 1 << 20 or start.block_align != size * start.channels)
         return c.corrupt(trackFormat(id, start));
     if (start.device_name_len > max_device_name or start.file_name_len == 0 or start.file_name_len > max_file_name)
         return c.corrupt(.{ .track_names = .{ .track = id } });
@@ -2537,11 +2654,13 @@ fn trackFormat(id: u32, start: journal.TrackStart) Corruption {
     return .{ .track_format = .{ .track = id, .sample = @backingInt(start.sample), .channels = start.channels, .rate = start.rate, .block_align = start.block_align } };
 }
 
-/// A track's file name is one uniqueFileName could have made: a name, not a path.
+/// A track's file name is one uniqueFileName could have made: a name, not a path. And it fits
+/// the folder, which may have been moved to a longer path since.
 fn checkFileName(c: *Compressor, id: u32, name: []const u8) Corrupt!void {
     const ok = std.unicode.wtf8ValidateSlice(name) and std.mem.indexOfAny(u8, name, "\\/:") == null and
         !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
     if (!ok) return c.corrupt(.{ .track_names = .{ .track = id } });
+    if (c.recording.dir.len + 1 + name.len > max_path) return c.corrupt(.{ .track_path = .{ .track = id } });
 }
 
 /// The longest names a track start has: see writeTrackStart and uniqueFileName.
@@ -2880,6 +2999,7 @@ fn videoFailed(c: *Compressor, t: *VideoOut, action: FileProblem.Action, err: u3
     const file = t.file();
     const problem: FileProblem = .{ .action = action, .err = err };
     t.phase = .{ .failed = problem };
+    if (problem.retryable()) c.retryable = true;
     c.recording.fail(t.id, if (action == .mux) .{ .video_mux = .{ .err = @enumFromInt(err), .frame = frame } } else .{ .track_file = problem });
     if (file) |f| {
         // As far as it got is good: finished, as at its end, when the frames were the trouble.
@@ -2899,6 +3019,7 @@ fn videoFailed(c: *Compressor, t: *VideoOut, action: FileProblem.Action, err: u3
 fn trackFailed(c: *Compressor, t: *OutTrack, action: FileProblem.Action, err: win32.WIN32_ERROR) void {
     if (t.failure != null) return;
     t.failure = .{ .action = action, .err = @backingInt(err) };
+    if (t.failure.?.retryable()) c.retryable = true;
     c.recording.fail(t.id, .{ .track_file = t.failure.? });
 }
 
@@ -2947,10 +3068,7 @@ fn finalizeTrack(c: *Compressor, t: *OutTrack, end_qpc: u64) void {
     var header: [flac.header_len]u8 = undefined;
     const tags = trackTags(c, t);
     flac.writeHeader(&header, t.encoder.format, t.encoder.info, &tags);
-    var n: u32 = undefined;
-    if (0 == win32.SetFilePointerEx(file, .{ .QuadPart = 0 }, null, win32.FILE_BEGIN) or
-        0 == win32.WriteFile(file, &header, header.len, &n, null) or
-        0 == win32.FlushFileBuffers(file))
+    if (!writeAt(file, 0, &header) or 0 == win32.FlushFileBuffers(file))
         trackFailed(c, t, .finish, win32.GetLastError());
     win32.closeHandle(file);
     t.file = null;
@@ -3060,10 +3178,10 @@ fn trackTags(c: *Compressor, t: *const OutTrack) flac.Tags {
 // ---------------------------------------------------------------------------
 
 /// `rec_dir\2026-11-16 15-42-07`, or with " (2)" and so on if that's taken.
-fn createDir(gpa: std.mem.Allocator, rec_dir: []const u16, t: win32.SYSTEMTIME) error{ AccessDenied, Unexpected }![:0]const u16 {
+fn createDir(gpa: std.mem.Allocator, rec_dir: []const u16, t: win32.SYSTEMTIME, err: *win32.WIN32_ERROR) error{Failed}![:0]const u16 {
     var n: u32 = 1;
     while (true) : (n += 1) {
-        var name_buf: [64]u8 = undefined;
+        var name_buf: [max_dir_name]u8 = undefined;
         const name = if (n == 1)
             std.fmt.bufPrint(&name_buf, "{d}-{d:0>2}-{d:0>2} {d:0>2}-{d:0>2}-{d:0>2}", .{ t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond }) catch unreachable
         else
@@ -3071,7 +3189,7 @@ fn createDir(gpa: std.mem.Allocator, rec_dir: []const u16, t: win32.SYSTEMTIME) 
         var dir_buf: PathBuf = undefined;
         const dir = joinPath(&dir_buf, rec_dir, name);
         // The recording keeps it.
-        if (try createNewDir(dir)) {
+        if (try createNewDir(dir, err)) {
             const kept = gpa.allocSentinel(u16, dir.len, 0) catch @panic("out of memory");
             @memcpy(kept, dir);
             return kept;
@@ -3079,35 +3197,34 @@ fn createDir(gpa: std.mem.Allocator, rec_dir: []const u16, t: win32.SYSTEMTIME) 
     }
 }
 
-/// A recording folder that never got started: nothing to keep.
-fn removeEmptyDir(dir: [:0]const u16) void {
-    if (0 == win32.RemoveDirectoryW(dir)) win32.panicWin32("RemoveDirectory(recording)", win32.GetLastError());
-}
+const max_dir_name = "65535-12-31 23-59-59 (4294967295)".len;
 
 /// Opens the recording folder's lock file, held while someone works on the recording (see
-/// Recording.lock_file), or null if someone already is (or GetLastError says why not).
-fn lockRecording(dir: []const u16) ?win32.HANDLE {
+/// Recording.lock_file). ERROR_SHARING_VIOLATION: someone already is.
+fn lockRecording(dir: []const u16, err: *win32.WIN32_ERROR) error{Failed}!win32.HANDLE {
     var path_buf: PathBuf = undefined;
     const path = joinPath(&path_buf, dir, "recording.lock");
     const h = win32.CreateFileW(path, .{ .DELETE = 1, .FILE_WRITE_DATA = 1 }, .{}, null, .OPEN_ALWAYS, .{ .FILE_ATTRIBUTE_NORMAL = 1, .FILE_FLAG_DELETE_ON_CLOSE = 1 }, null);
-    if (h == win32.INVALID_HANDLE_VALUE) return null;
+    if (h == win32.INVALID_HANDLE_VALUE) {
+        err.* = win32.GetLastError();
+        return error.Failed;
+    }
     return h;
 }
 
 /// Whether it was created: false if it already exists.
-fn createNewDir(path: [:0]const u16) error{ AccessDenied, Unexpected }!bool {
+fn createNewDir(path: [:0]const u16, err: *win32.WIN32_ERROR) error{Failed}!bool {
     if (0 != win32.CreateDirectoryW(path, null)) return true;
-    return switch (win32.GetLastError()) {
-        .ERROR_ALREADY_EXISTS => false,
-        .ERROR_ACCESS_DENIED => error.AccessDenied,
-        else => error.Unexpected,
-    };
+    err.* = win32.GetLastError();
+    return if (err.* == .ERROR_ALREADY_EXISTS) false else error.Failed;
 }
 
-/// `dir\name`, allocated. `name` is UTF-8.
 /// A path built on the stack (see joinPath).
 const PathBuf = [max_path:0]u16;
-const max_path = 260;
+/// MAX_PATH, less the terminator it counts.
+const max_path = 259;
+/// A recording's folder's: leaves room for its files' names (see uniqueFileName).
+pub const max_dir = max_path - 1 - 64;
 
 /// `dir\name` in `buf`. Paths past MAX_PATH aren't supported (they'd need the \\?\ form).
 fn joinPath(buf: *PathBuf, dir: []const u16, name: []const u8) [:0]const u16 {
@@ -3722,8 +3839,8 @@ fn crashAndRecover(gpa: std.mem.Allocator, kernel: *const resample.Kernel, root:
     const a_dir = joinPath(&a_buf, root, std.fmt.bufPrint(&name_buf, "live{d}", .{index}) catch unreachable);
     var b_buf: PathBuf = undefined;
     const b_dir = joinPath(&b_buf, root, std.fmt.bufPrint(&name_buf, "crashed{d}", .{index}) catch unreachable);
-    try std.testing.expect(try createNewDir(a_dir));
-    try std.testing.expect(try createNewDir(b_dir));
+    makeTestDir(a_dir);
+    makeTestDir(b_dir);
 
     // Live: written and compressed together, up to the crash.
     const r = testRecording(a_dir, false);
@@ -3733,7 +3850,8 @@ fn crashAndRecover(gpa: std.mem.Allocator, kernel: *const resample.Kernel, root:
     const start_qpc = qpc100ns() - (test_ticks / 100 + 1) * 10_000_000;
     r.start_qpc = start_qpc;
     r.segment_capacity = test_journal_capacity;
-    r.segment = try r.openSegment(0, test_journal_capacity, 0);
+    var err: win32.WIN32_ERROR = undefined;
+    r.segment = r.openSegment(0, test_journal_capacity, 0, &err) catch win32.panicWin32("openSegment", err);
     var c: Compressor = .{ .recording = r, .chunk = try r.allocator().alignedAlloc(u8, .@"16", @sizeOf(journal.Header)), .kernel = kernel };
     try std.testing.expect(try startCompressor(&c));
     var sim: Sim = .{ .gpa = gpa, .start_qpc = start_qpc };
@@ -3784,7 +3902,8 @@ fn crashAndRecover(gpa: std.mem.Allocator, kernel: *const resample.Kernel, root:
             while (try advance(&c, r.progress.load(.acquire)) != .ended) {}
             try completeFiles(&c);
             copyTestDir(a_dir, b_dir);
-            removeJournal(&c);
+            removeJournal(r);
+            freeTracks(&c);
         },
     }
     r.allocator().free(c.chunk);
@@ -3795,15 +3914,15 @@ fn crashAndRecover(gpa: std.mem.Allocator, kernel: *const resample.Kernel, root:
     // again, from that.
     var c_buf: PathBuf = undefined;
     const c_dir = joinPath(&c_buf, root, std.fmt.bufPrint(&name_buf, "again{d}", .{index}) catch unreachable);
-    try std.testing.expect(try createNewDir(c_dir));
+    makeTestDir(c_dir);
     test_crash_copy = .{ .from = b_dir, .to = c_dir };
     defer test_crash_copy = null;
     try expectRecovered(gpa, b_dir, testCopyAtFirstCheckpoint);
-    try expectSameFiles(gpa, a_dir, b_dir);
+    try expectSameFiles(gpa, a_dir, .live, b_dir);
     try expectCamCarriedOn(gpa, a_dir, last_tick);
     if (test_crash_copy.?.copied) {
         try expectRecovered(gpa, c_dir, null);
-        try expectSameFiles(gpa, a_dir, c_dir);
+        try expectSameFiles(gpa, a_dir, .live, c_dir);
     }
 }
 
@@ -3933,6 +4052,10 @@ fn expectOnlySimFailures(failures: []const Recording.Failure) !void {
 fn destroyTestRecording(r: *Recording) !void {
     errdefer for (r.failures.items) |f| std.debug.print("recording failure (track {d}): {f}\n", .{ f.id, f.problem });
     try expectOnlySimFailures(r.failures.items);
+    try freeTestRecording(r);
+}
+
+fn freeTestRecording(r: *Recording) !void {
     const gpa = r.allocator();
     r.failures.deinit(gpa);
     gpa.free(r.dir);
@@ -3996,7 +4119,11 @@ fn expectCamCarriedOn(gpa: std.mem.Allocator, dir: [:0]const u16, last_tick: u32
 }
 /// Both folders hold the same FLAC and MP4 files, byte for byte (aside from the crashed one's
 /// FLAC RECOVERED tags), and nothing else: no journal or checkpoint left.
-fn expectSameFiles(gpa: std.mem.Allocator, a_dir: [:0]const u16, b_dir: [:0]const u16) !void {
+fn expectSameFiles(gpa: std.mem.Allocator, a_dir: [:0]const u16, a_kind: enum { live, recovered }, b_dir: [:0]const u16) !void {
+    const a_tag: u8 = switch (a_kind) {
+        .live => '0',
+        .recovered => '1',
+    };
     var names: std.ArrayList([]u8) = .empty;
     defer {
         for (names.items) |n| gpa.free(n);
@@ -4030,18 +4157,18 @@ fn expectSameFiles(gpa: std.mem.Allocator, a_dir: [:0]const u16, b_dir: [:0]cons
                 // which is 1 unless the webcam's file was finished before the checkpoint
                 // (recovery doesn't touch a finished file).
                 try std.testing.expect(a.len > 4096);
-                try std.testing.expectEqual('0', try testMp4Tag(a, "RECOVERED"));
+                try std.testing.expectEqual(a_tag, try testMp4Tag(a, "RECOVERED"));
                 const at = testMp4TagAt(b, "RECOVERED") orelse return error.TestNotRecovered;
                 try std.testing.expect(b[at] == '0' or b[at] == '1');
-                b[at] = '0';
+                b[at] = a_tag;
             }
             try std.testing.expect(std.mem.eql(u8, a, b));
             continue;
         }
         // The same length either way, so nothing after it moves.
-        try std.testing.expect(std.mem.indexOf(u8, a, "RECOVERED=0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, a, &("RECOVERED=".* ++ .{a_tag})) != null);
         const at = std.mem.indexOf(u8, b, "RECOVERED=1") orelse return error.TestNotRecovered;
-        b[at + "RECOVERED=".len] = '0';
+        b[at + "RECOVERED=".len] = a_tag;
         errdefer std.debug.print("{d} bytes live, {d} recovered\n", .{ a.len, b.len });
         try std.testing.expect(std.mem.eql(u8, a, b));
     }
@@ -4093,7 +4220,7 @@ test "a damaged checkpoint is reported, not crashed on, and nothing is removed" 
     defer removeTestDir(root);
     var dir_buf: PathBuf = undefined;
     const dir = joinPath(&dir_buf, root, "damaged");
-    try std.testing.expect(try createNewDir(dir));
+    makeTestDir(dir);
     for ([_][]const u8{ "checkpoint.bin", "journal-000000.bbj" }) |name| {
         var path_buf: PathBuf = undefined;
         const h = win32.CreateFileW(joinPath(&path_buf, dir, name), .{ .FILE_WRITE_DATA = 1 }, .{}, null, .CREATE_NEW, .{ .FILE_ATTRIBUTE_NORMAL = 1 }, null);
@@ -4107,7 +4234,234 @@ test "a damaged checkpoint is reported, not crashed on, and nothing is removed" 
     const recovery = recover(dir, &failures, gpa);
     try std.testing.expect(recovery == .corrupt);
     try std.testing.expect(recovery.corrupt == .checkpoint_version);
-    try std.testing.expect(unfinished(dir));
+    try std.testing.expect(hasTestJournal(dir));
+}
+
+test "a file that can't be finished keeps the journal, and a recovery finishes it" {
+    global_gpa = std.testing.allocator;
+    const gpa = std.testing.allocator;
+    const kernel = try gpa.create(resample.Kernel);
+    defer gpa.destroy(kernel);
+    kernel.init();
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+    var dir_buf: PathBuf = undefined;
+    const dir = joinPath(&dir_buf, root, "failed");
+    makeTestDir(dir);
+    var crashed_buf: PathBuf = undefined;
+    const crashed_dir = joinPath(&crashed_buf, root, "crashed");
+    makeTestDir(crashed_dir);
+
+    const r = testRecording(dir, false);
+    r.start_qpc = qpc100ns() - (test_ticks / 100 + 1) * 10_000_000;
+    r.segment_capacity = test_journal_capacity;
+    var err: win32.WIN32_ERROR = undefined;
+    r.segment = r.openSegment(0, test_journal_capacity, 0, &err) catch win32.panicWin32("openSegment", err);
+    var c: Compressor = .{ .recording = r, .chunk = try r.allocator().alignedAlloc(u8, .@"16", @sizeOf(journal.Header)), .kernel = kernel };
+    try std.testing.expect(try startCompressor(&c));
+    var sim: Sim = .{ .gpa = gpa, .start_qpc = r.start_qpc };
+    defer sim.deinit();
+    for (0..200) |t| {
+        const tick: u32 = @intCast(t);
+        try sim.tick(r, tick);
+        if (tick % flush_every == 0) flushSegment(r);
+        if (tick % compressor_every == 0) _ = try advance(&c, r.progress.load(.acquire));
+        if (tick > 0 and tick % checkpoint_every == 0) checkpoint(&c);
+    }
+    writeChunk(r, .{ .len = 0, .track = 0, .seq = 0, .kind = .recording_end }, &.{});
+    flushSegment(r);
+    win32.closeHandle(r.segment);
+    while (try advance(&c, r.progress.load(.acquire)) != .ended) {}
+    // What its files should be: a crash's here are recovered complete (see crash_points).
+    copyTestDir(dir, crashed_dir);
+
+    // Another program has the start of a file locked, so its header can't be written.
+    const locked = blk: {
+        var path_buf: PathBuf = undefined;
+        const h = win32.CreateFileW(joinPath(&path_buf, dir, "Mic A.flac"), .{ .FILE_READ_DATA = 1 }, .{ .READ = 1, .WRITE = 1, .DELETE = 1 }, null, .OPEN_EXISTING, .{ .FILE_ATTRIBUTE_NORMAL = 1 }, null);
+        if (h == win32.INVALID_HANDLE_VALUE) win32.panicWin32("CreateFile(to lock)", win32.GetLastError());
+        if (0 == win32.LockFile(h, 0, 0, flac.header_len, 0)) win32.panicWin32("LockFile", win32.GetLastError());
+        break :blk h;
+    };
+    try finish(&c);
+    try std.testing.expectEqual(2, r.failures.items.len);
+    const finish_failed: Problem = .{ .track_file = .{ .action = .finish, .err = @backingInt(win32.ERROR_LOCK_VIOLATION) } };
+    try std.testing.expectEqual(finish_failed, r.failures.items[0].problem);
+    try std.testing.expectEqual(Problem.kept_journal, r.failures.items[1].problem);
+    try std.testing.expect(hasTestJournal(dir));
+    r.allocator().free(c.chunk);
+    try freeTestRecording(r);
+
+    // A recovery that can't finish it either keeps the journal again.
+    var failures: std.ArrayList(Recording.Failure) = .empty;
+    defer failures.deinit(gpa);
+    try std.testing.expectEqual(Recovery.incomplete, recover(dir, &failures, gpa));
+    try std.testing.expectEqual(1, failures.items.len);
+    try std.testing.expectEqual(finish_failed, failures.items[0].problem);
+    try std.testing.expect(hasTestJournal(dir));
+
+    win32.closeHandle(locked);
+    try expectRecovered(gpa, dir, null);
+    try std.testing.expect(!hasTestJournal(dir));
+    try expectRecovered(gpa, crashed_dir, null);
+    try expectSameFiles(gpa, crashed_dir, .recovered, dir);
+}
+
+test "without room for the next journal file, what's recorded is still finished" {
+    global_gpa = std.testing.allocator;
+    const gpa = std.testing.allocator;
+    const kernel = try gpa.create(resample.Kernel);
+    defer gpa.destroy(kernel);
+    kernel.init();
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+    var dir_buf: PathBuf = undefined;
+    const dir = joinPath(&dir_buf, root, "full");
+    makeTestDir(dir);
+
+    const r = testRecording(dir, false);
+    r.start_qpc = qpc100ns() - (test_ticks / 100 + 1) * 10_000_000;
+    r.segment_capacity = test_journal_capacity;
+    var err: win32.WIN32_ERROR = undefined;
+    r.segment = r.openSegment(0, test_journal_capacity, 0, &err) catch win32.panicWin32("openSegment", err);
+    var c: Compressor = .{ .recording = r, .chunk = try r.allocator().alignedAlloc(u8, .@"16", @sizeOf(journal.Header)), .kernel = kernel };
+    try std.testing.expect(try startCompressor(&c));
+    var sim: Sim = .{ .gpa = gpa, .start_qpc = r.start_qpc };
+    defer sim.deinit();
+    for (0..40) |t| try sim.tick(r, @intCast(t));
+    try std.testing.expect(r.segment_written > r.progress.load(.acquire));
+
+    // It can't be made: there's one already.
+    makeTestFile(dir, "journal-000001.bbj", win32.FILE_ATTRIBUTE_NORMAL);
+    try std.testing.expect(!nextSegment(r, 0));
+    try std.testing.expectEqual(1, r.failures.items.len);
+    try std.testing.expectEqual(Problem{ .next_journal = @backingInt(win32.ERROR_FILE_EXISTS) }, r.failures.items[0].problem);
+    try std.testing.expectEqual(r.segment_written, r.progress.load(.acquire));
+    win32.closeHandle(r.segment);
+    while (try advance(&c, r.progress.load(.acquire)) != .idle) {}
+    try std.testing.expectEqual(r.segment_written, c.offset);
+    try finish(&c);
+    try std.testing.expectEqual(1, r.failures.items.len);
+    try std.testing.expect(!hasTestJournal(dir));
+    r.allocator().free(c.chunk);
+    try freeTestRecording(r);
+}
+
+test "a checkpoint that has a failure ends its retries, so a recovery doesn't save one" {
+    global_gpa = std.testing.allocator;
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+    const r = testRecording(root, false);
+    var c: Compressor = .{ .recording = r, .chunk = &.{}, .kernel = undefined, .retryable = true };
+    r.recovering = true;
+    checkpoint(&c);
+    try std.testing.expect(c.retryable);
+    try std.testing.expect(!hasTestJournal(root));
+    r.recovering = false;
+    checkpoint(&c);
+    try std.testing.expect(!c.retryable);
+    try std.testing.expect(hasTestJournal(root));
+    try destroyTestRecording(r);
+}
+
+test "what a recovery that can't start says" {
+    global_gpa = std.testing.allocator;
+    const gpa = std.testing.allocator;
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+    var failures: std.ArrayList(Recording.Failure) = .empty;
+    defer failures.deinit(gpa);
+
+    // Relative, so it's only too long as a full path.
+    const long: [max_dir:0]u16 = @splat('a');
+    try std.testing.expectEqual(Recovery.path_too_long, recover(&long, &failures, gpa));
+    var dir_buf: PathBuf = undefined;
+    const dir = joinPath(&dir_buf, root, "recording");
+    try std.testing.expectEqual(Recovery.not_found, recover(dir, &failures, gpa));
+    makeTestDir(dir);
+    try std.testing.expectEqual(Recovery.nothing_to_recover, recover(dir, &failures, gpa));
+
+    makeTestFile(dir, "journal-000000.bbj", win32.FILE_ATTRIBUTE_NORMAL);
+    {
+        var err: win32.WIN32_ERROR = undefined;
+        const lock = lockRecording(dir, &err) catch win32.panicWin32("lockRecording", err);
+        defer win32.closeHandle(lock);
+        try std.testing.expectEqual(Recovery.busy, recover(dir, &failures, gpa));
+    }
+    makeTestFile(dir, "recording.lock", win32.FILE_ATTRIBUTE_READONLY);
+    const recovery = recover(dir, &failures, gpa);
+    var path_buf: PathBuf = undefined;
+    if (0 == win32.SetFileAttributesW(joinPath(&path_buf, dir, "recording.lock"), win32.FILE_ATTRIBUTE_NORMAL)) win32.panicWin32("SetFileAttributes", win32.GetLastError());
+    try std.testing.expectEqualStrings("locking", recovery.failed.action);
+    try std.testing.expectEqual(@backingInt(win32.ERROR_ACCESS_DENIED), recovery.failed.err);
+    try std.testing.expectEqual(0, failures.items.len);
+}
+
+fn makeTestFile(dir: []const u16, name: []const u8, attributes: win32.FILE_FLAGS_AND_ATTRIBUTES) void {
+    var path_buf: PathBuf = undefined;
+    const h = win32.CreateFileW(joinPath(&path_buf, dir, name), .{ .FILE_WRITE_DATA = 1 }, .{}, null, .CREATE_NEW, attributes, null);
+    if (h == win32.INVALID_HANDLE_VALUE) win32.panicWin32("CreateFile(test)", win32.GetLastError());
+    win32.closeHandle(h);
+}
+
+test "a recording starts and stops, or says why it couldn't start" {
+    global_gpa = std.testing.allocator;
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+    // Only takes messages: it's never on screen.
+    const hwnd = win32.CreateWindowExW(.{}, win32.L("Static"), null, .{}, 0, 0, 0, 0, win32.HWND_MESSAGE, null, null, null) orelse
+        win32.panicWin32("CreateWindowEx(test)", win32.GetLastError());
+    defer if (0 == win32.DestroyWindow(hwnd)) win32.panicWin32("DestroyWindow(test)", win32.GetLastError());
+
+    const long: [max_dir]u16 = @splat('a');
+    try std.testing.expectEqualStrings("Couldn't start recording: the recordings folder's path is too long, 194 characters", Recording.create(hwnd, &long).failed.slice());
+    var missing_buf: PathBuf = undefined;
+    try std.testing.expectEqualStrings("Couldn't create a folder for the recording, error 3", Recording.create(hwnd, joinPath(&missing_buf, root, "missing")).failed.slice());
+
+    const r = Recording.create(hwnd, root).ok;
+    var dir_buf: PathBuf = undefined;
+    @memcpy(dir_buf[0..r.dir.len], r.dir);
+    dir_buf[r.dir.len] = 0;
+    const dir = dir_buf[0..r.dir.len :0];
+    try std.testing.expect(hasTestJournal(dir));
+    r.stop();
+    var msg: win32.MSG = undefined;
+    while (true) switch (win32.GetMessageW(&msg, hwnd, failed_msg, finished_msg)) {
+        -1 => win32.panicWin32("GetMessage", win32.GetLastError()),
+        else => {
+            if (msg.message == finished_msg) break;
+            std.debug.print("{f}\n", .{r.failure(msg.wParam).problem});
+            return error.TestRecordingFailed;
+        },
+    };
+    try std.testing.expectEqual(@intFromPtr(r), @as(usize, @bitCast(msg.lParam)));
+    r.destroy(struct {
+        fn check(debug_allocator: *std.heap.DebugAllocator(.{})) void {
+            if (debug_allocator.deinit() == .leak) std.debug.panic("the recording leaked memory", .{});
+        }
+    }.check);
+    // Nothing was recorded, and its journal and lock are gone.
+    if (0 == win32.RemoveDirectoryW(dir)) win32.panicWin32("RemoveDirectory(test)", win32.GetLastError());
+}
+
+test "a track with more channels than FLAC stores is reported as damage" {
+    var c: Compressor = .{ .recording = undefined, .chunk = &.{}, .kernel = undefined };
+    var start = std.mem.zeroes(journal.TrackStart);
+    start.sample = .i16;
+    start.channels = flac.max_channels;
+    start.block_align = 2 * flac.max_channels;
+    start.rate = 48000;
+    start.file_name_len = 1;
+    try checkTrackStart(&c, 1, start);
+    start.channels += 1;
+    start.block_align += 2;
+    try std.testing.expectError(error.Corrupt, checkTrackStart(&c, 1, start));
+    try std.testing.expect(c.problem.? == .track_format);
 }
 
 var test_dirs: u32 = 0;
@@ -4120,9 +4474,17 @@ fn testTempDir(buf: *PathBuf) [:0]const u16 {
     // GetTempPath ends with a backslash.
     test_dirs += 1;
     const dir = joinPath(buf, tmp[0 .. n - 1], std.fmt.bufPrint(&name_buf, "BlackBoxTest-{d}-{d}", .{ win32.GetCurrentProcessId(), test_dirs }) catch unreachable);
-    if (!(createNewDir(dir) catch |e| std.debug.panic("creating the test folder failed: {t}", .{e})))
-        std.debug.panic("the test folder already exists", .{});
+    makeTestDir(dir);
     return dir;
+}
+
+fn makeTestDir(dir: [:0]const u16) void {
+    if (0 == win32.CreateDirectoryW(dir, null)) win32.panicWin32("CreateDirectory(test)", win32.GetLastError());
+}
+
+fn hasTestJournal(dir: []const u16) bool {
+    var err: win32.WIN32_ERROR = undefined;
+    return unfinished(dir, &err) catch win32.panicWin32("unfinished", err);
 }
 
 /// Calls `f(ctx, name)` for each file (not folder) in `dir`.
@@ -4133,7 +4495,7 @@ fn eachTestFile(dir: []const u16, ctx: anytype, comptime f: fn (@TypeOf(ctx), []
     const find = win32.FindFirstFileW(pattern, &data);
     // FindFileHandle: INVALID_HANDLE_VALUE as an integer.
     if (find == -1) win32.panicWin32("FindFirstFile", win32.GetLastError());
-    defer _ = win32.FindClose(find);
+    defer findClose(find);
     while (true) {
         if (data.dwFileAttributes & @as(u32, @bitCast(win32.FILE_ATTRIBUTE_DIRECTORY)) == 0)
             f(ctx, std.mem.sliceTo(&data.cFileName, 0));
@@ -4223,7 +4585,7 @@ fn removeTestDir(dir: [:0]const u16) void {
             win32.panicWin32("FindNextFile", win32.GetLastError());
         }
     }
-    _ = win32.FindClose(find);
+    findClose(find);
     eachTestFile(dir, Ctx{ .dir = dir }, Ctx.delete);
     if (0 == win32.RemoveDirectoryW(dir)) win32.panicWin32("RemoveDirectory(test)", win32.GetLastError());
 }

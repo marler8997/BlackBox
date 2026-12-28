@@ -250,6 +250,7 @@ const Window = struct {
     note_shown: bool = false,
     /// bb's window settings as last applied, see syncWindow.
     collapsed: bool = false,
+    collapsed_client_h: i32 = 0,
     always_on_top: bool = false,
     exclude_from_capture: bool = false,
     /// Client height to restore when expanding.
@@ -809,20 +810,19 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
             return 0;
         },
         record.failed_msg => {
-            const id: u32 = @intCast(wparam);
             // Alive: it posts finished_msg (after this) before it's destroyed.
             const r: *record.Recording = @ptrFromInt(@as(usize, @bitCast(lparam)));
-            const f = r.failure(id) orelse return 0;
+            const f = r.failure(wparam);
             // As much as fits where it's shown.
             const message: bb.Message = .init("{f}", .{f.problem});
-            if (id != 0) {
-                bb.setSourceRecordError(id, message);
+            if (f.id != 0) {
+                bb.setSourceRecordError(f.id, message);
             } else if (f.stops and r == w.recording) {
                 // The recording being made can't go on: it stops.
                 bb.recordingFailed(message);
             } else {
-                // A problem that stops nothing, or from a recording being finished: shown.
-                bb.recordingProblem(message);
+                // A problem that stops nothing, or from a recording being finished.
+                bb.setProblem(message);
             }
             syncWindow(w);
             return 0;
@@ -1424,7 +1424,7 @@ fn ask(w: *Window, c: bb.Confirm) bool {
         .dismissed => return false,
         .close_when => unreachable,
         .failed => |p| {
-            bb.recordingProblem(.init("Couldn't ask \"{s}\": {f}", .{ t.title, p }));
+            bb.setProblem(.init("Couldn't ask \"{s}\": {f}", .{ t.title, p }));
             return false;
         },
     }
@@ -1452,7 +1452,7 @@ fn showError(w: *Window, title: []const u8, message: []const u8) void {
         .button, .dismissed => {},
         .close_when => unreachable,
         .failed => |p| {
-            bb.recordingProblem(.init("{s}: {s} ({f})", .{ title, std.mem.sliceTo(message, '\r'), p }));
+            bb.setProblem(.init("{s}: {s} ({f})", .{ title, std.mem.sliceTo(message, '\r'), p }));
             win32.invalidateHwnd(w.hwnd);
         },
     }
@@ -1529,23 +1529,16 @@ fn syncWindow(w: *Window) void {
         applyCaptureExclusion(hwnd);
         applyCaptureExclusion(w.menu_hwnd);
         applyCaptureExclusion(w.note_hwnd);
-        // Whether there's a warning about it changes the collapsed height.
-        if (w.collapsed) {
-            var rect: win32.RECT = undefined;
-            if (0 == win32.GetWindowRect(hwnd, &rect)) win32.panicWin32("GetWindowRect", win32.GetLastError());
-            if (0 == win32.SetWindowPos(hwnd, null, 0, 0, rect.right - rect.left, nonClientHeight(hwnd) + bb.collapsedHeight(win32.dpiFromHwnd(hwnd)), .{ .NOMOVE = 1, .NOZORDER = 1, .NOACTIVATE = 1 }))
-                win32.panicWin32("SetWindowPos(collapsed)", win32.GetLastError());
-        }
     }
     const collapsed = bb.settings().collapsed;
-    if (collapsed != w.collapsed) {
-        const client_h = win32.getClientSize(hwnd).cy;
+    // Collapsed, its warnings coming and going change its height.
+    const collapsed_h = if (collapsed) bb.collapsedHeight(win32.dpiFromHwnd(hwnd)) else 0;
+    if (collapsed != w.collapsed or collapsed_h != w.collapsed_client_h) {
+        if (collapsed and !w.collapsed) w.expanded_client_h = win32.getClientSize(hwnd).cy;
         // Before resizing: WM_GETMINMAXINFO, sent during the resize, checks it.
         w.collapsed = collapsed;
-        const new_client_h = if (collapsed) blk: {
-            w.expanded_client_h = client_h;
-            break :blk bb.collapsedHeight(win32.dpiFromHwnd(hwnd));
-        } else w.expanded_client_h;
+        w.collapsed_client_h = collapsed_h;
+        const new_client_h = if (collapsed) collapsed_h else w.expanded_client_h;
         var rect: win32.RECT = undefined;
         if (0 == win32.GetWindowRect(hwnd, &rect)) win32.panicWin32("GetWindowRect", win32.GetLastError());
         if (0 == win32.SetWindowPos(hwnd, null, 0, 0, rect.right - rect.left, nonClientHeight(hwnd) + new_client_h, .{ .NOMOVE = 1, .NOZORDER = 1, .NOACTIVATE = 1 }))
