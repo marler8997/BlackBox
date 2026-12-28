@@ -791,21 +791,25 @@ pub const Aligner = struct {
             e.segment_start = false;
         }
         a.decide();
-        if (e.packet.first_frame > a.next_frame) {
-            // The device's position skipped: audio lost, silence in its place.
-            const lost = e.packet.first_frame - a.next_frame;
+        const skipped = e.packet.first_frame -| a.next_frame;
+        // As far as its timestamps didn't skip with it, only the device's count was wrong.
+        const not_lost = @min(skipped, @as(u64, @intCast(@max(0, -e.snap))));
+        const lost = skipped - not_lost;
+        const snap = e.snap + @as(i64, @intCast(not_lost));
+        if (lost > 0) {
+            // Silence in its place.
             a.stats.gaps += 1;
             a.stats.gap_frames += lost;
             a.insertSilence(k, lost, sink);
         }
-        if (e.snap > 0) {
+        if (snap > 0) {
             a.stats.stalls += 1;
-            a.stats.stall_frames += @intCast(e.snap);
-            a.insertSilence(k, @intCast(e.snap), sink);
-        } else if (e.snap < 0) {
+            a.stats.stall_frames += @intCast(snap);
+            a.insertSilence(k, @intCast(snap), sink);
+        } else if (snap < 0) {
             a.stats.drops += 1;
-            a.stats.drop_frames += @intCast(-e.snap);
-            a.drop(k, @intCast(-e.snap), sink);
+            a.stats.drop_frames += @intCast(-snap);
+            a.drop(k, @intCast(-snap), sink);
         }
         a.shift += e.snap;
         if (!e.packet.timestamp_error) {

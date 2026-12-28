@@ -37,6 +37,9 @@ const Scenario = struct {
     /// The device stops counting at this time for stall_seconds.
     stall_at: ?f64 = null,
     stall_seconds: f64 = 0.3,
+    /// The device's position skips this far ahead at this time, though it lost nothing.
+    skip_at: ?f64 = null,
+    skip_seconds: f64 = 1,
     /// The device restarts (its position goes back to 0) at this time.
     restart_at: ?f64 = null,
     /// Fraction of packets with a garbage timestamp, and whether Windows flags them.
@@ -50,6 +53,8 @@ const Scenario = struct {
     /// The worst sync error allowed at any click, and at the last.
     worst_ms: f64 = 1.5,
     last_ms: f64 = 0.8,
+    /// The longest silence allowed. The signal has none.
+    silence_ms: ?f64 = null,
 };
 
 fn zero(_: f64) f64 {
@@ -76,6 +81,9 @@ const scenarios = [_]Scenario{
     .{ .name = "50 ms of packets lost, three times", .ppm = plus42, .drops = &.{ 8, 14, 20 } },
     .{ .name = "lost packets, flagged DATA_DISCONTINUITY", .ppm = plus42, .drops = &.{ 8, 14, 20 }, .flag_discontinuity = true },
     .{ .name = "device stops counting for 300 ms", .ppm = plus42, .stall_at = 12 },
+    .{ .name = "position skips 1 s, nothing lost", .ppm = plus42, .skip_at = 12, .silence_ms = 1 },
+    .{ .name = "position skips an hour, nothing lost", .ppm = plus42, .skip_at = 12, .skip_seconds = 3600, .silence_ms = 1 },
+    .{ .name = "position skips 1 s, 300 ms lost", .ppm = plus42, .skip_at = 12, .stall_at = 12, .silence_ms = 310 },
     .{ .name = "device restarts: its position goes back to 0", .ppm = plus42, .restart_at = 15 },
     .{ .name = "2% of timestamps garbage, flagged TIMESTAMP_ERROR", .ppm = plus42, .bad_timestamps = 0.02, .flag_bad_timestamps = true },
     .{ .name = "2% of timestamps garbage, unflagged", .ppm = plus42, .bad_timestamps = 0.02 },
@@ -145,6 +153,7 @@ fn run(gpa: std.mem.Allocator, kernel: *const resample.Kernel, reference: []cons
     var t: f64 = 0.0037;
     var position: u64 = 0;
     var stalled = false;
+    var skipped = false;
     var restarted = false;
     var rewound = false;
     var lost_since_delivered = false;
@@ -157,6 +166,10 @@ fn run(gpa: std.mem.Allocator, kernel: *const resample.Kernel, reference: []cons
         if (sc.rewind_at) |at| if (!rewound and t >= at) {
             rewound = true;
             t -= sc.rewind_seconds;
+        };
+        if (sc.skip_at) |at| if (!skipped and t >= at) {
+            skipped = true;
+            position += @intFromFloat(sc.skip_seconds * rate);
         };
         if (sc.restart_at) |at| if (!restarted and t >= at) {
             restarted = true;
@@ -225,6 +238,11 @@ fn run(gpa: std.mem.Allocator, kernel: *const resample.Kernel, reference: []cons
     try std.testing.expectEqual(reference.len, out.samples.items.len);
     // Recovery carries on exactly where it was.
     try std.testing.expectEqualSlices(f32, out.samples.items[resumed_from..], resumed_out.samples.items);
+    if (sc.silence_ms) |max| {
+        const ms = longestSilence(out.samples.items) * 1000 / rate;
+        errdefer std.debug.print("longest silence: {d:.2} ms\n", .{ms});
+        try std.testing.expect(ms <= max);
+    }
     // In sync throughout, and at the end.
     const sync = syncError(reference, out.samples.items);
     errdefer std.debug.print("sync error: worst {d:.2} ms, last {d:.2} ms over {d} clicks\n", .{ sync.worst_ms, sync.last_ms, sync.clicks });
@@ -232,6 +250,18 @@ fn run(gpa: std.mem.Allocator, kernel: *const resample.Kernel, reference: []cons
     try std.testing.expect(@abs(sync.worst_ms) <= sc.worst_ms);
     try std.testing.expect(@abs(sync.last_ms) <= sc.last_ms);
     try std.testing.expectEqual(@as(u32, 0), aligner.stats.resyncs);
+}
+
+/// In samples, leaving out the first and last second: the device starts a little after the
+/// recording, and ends a little before it.
+fn longestSilence(track: []const f32) f64 {
+    var longest: usize = 0;
+    var len: usize = 0;
+    for (track[rate .. track.len - rate]) |s| {
+        len = if (@abs(s) < 1e-7) len + 1 else 0;
+        longest = @max(longest, len);
+    }
+    return @floatFromInt(longest);
 }
 
 /// The sync error at each click: the lag (ms, positive = late) that best lines up the track
