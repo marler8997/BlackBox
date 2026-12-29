@@ -402,6 +402,20 @@ pub const Packet = extern struct {
     };
 };
 
+/// How many times something went wrong, and when it first and last did.
+pub const Faults = struct {
+    count: u64 = 0,
+    first: u64 = 0,
+    last: u64 = 0,
+
+    pub fn add(f: *Faults, when: u64, count: u64) void {
+        if (count == 0) return;
+        if (f.count == 0) f.first = when;
+        f.last = when;
+        f.count += count;
+    }
+};
+
 /// Puts one device's audio on the recording's timeline: output at the nominal rate from the
 /// recording's start, in step with the system clock, whatever the device's own clock does.
 /// Output goes to `sink`, which has `fn write(sink, frames: []const f32) void` (interleaved).
@@ -462,6 +476,17 @@ pub const Aligner = struct {
     xfade_pos: usize = 0,
 
     stats: Stats = .{},
+    /// Since the caller last cleared it. When is in frames of the output.
+    corrections: Corrections = .{},
+
+    pub const Corrections = struct {
+        missing: Faults = .{},
+        missing_frames: u64 = 0,
+        cut: Faults = .{},
+        cut_frames: u64 = 0,
+        outliers: Faults = .{},
+        resyncs: Faults = .{},
+    };
 
     pub const Stats = extern struct {
         gaps: u32 = 0,
@@ -643,6 +668,11 @@ pub const Aligner = struct {
         return .{ a.buffers.lookahead[start * ch ..][0 .. first_n * ch], a.buffers.lookahead[0 .. (frames - first_n) * ch] };
     }
 
+    /// The device isn't giving audio: it hasn't yet, or it's gone (endSegment).
+    pub fn idle(a: *const Aligner) bool {
+        return a.queue_len == 0 and a.corrector == null;
+    }
+
     /// The oldest packet still queued (its source is where to find it again), or null.
     pub fn head(a: *Aligner) ?Packet {
         return if (a.queue_len > 0) a.entry(0).packet else null;
@@ -800,15 +830,21 @@ pub const Aligner = struct {
             // Silence in its place.
             a.stats.gaps += 1;
             a.stats.gap_frames += lost;
+            a.corrections.missing.add(a.written, 1);
+            a.corrections.missing_frames += lost;
             a.insertSilence(k, lost, sink);
         }
         if (snap > 0) {
             a.stats.stalls += 1;
             a.stats.stall_frames += @intCast(snap);
+            a.corrections.missing.add(a.written, 1);
+            a.corrections.missing_frames += @intCast(snap);
             a.insertSilence(k, @intCast(snap), sink);
         } else if (snap < 0) {
             a.stats.drops += 1;
             a.stats.drop_frames += @intCast(-snap);
+            a.corrections.cut.add(a.written, 1);
+            a.corrections.cut_frames += @intCast(-snap);
             a.drop(k, @intCast(-snap), sink);
         }
         a.shift += e.snap;
@@ -924,6 +960,7 @@ pub const Aligner = struct {
         if (@abs(late) < outlier_seconds * @as(f64, @floatFromInt(a.rate))) return;
         e.packet.timestamp_error = true;
         a.stats.outliers += 1;
+        a.corrections.outliers.add(a.written, 1);
     }
 
     /// Frames the packet is behind where the line says its time puts it (negative: ahead).
@@ -952,6 +989,7 @@ pub const Aligner = struct {
         a.drain(k, true, until, sink);
         const c = &a.corrector.?;
         a.stats.resyncs += c.resyncs;
+        a.corrections.resyncs.add(a.written, c.resyncs);
         // A restarted device's positions start over: the drift line carries on from here.
         a.stats.drift.offset = @intCast(@as(i64, @intCast(a.stats.drift.offset)) + @as(i64, @intCast(a.next_frame - a.origin)) + a.shift);
         a.corrector = null;

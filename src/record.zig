@@ -24,6 +24,9 @@
 //! before the journal they cover may be overwritten or deleted, and at the end the files are
 //! complete on the disk before the checkpoint and journal go. A recovery finishes the files
 //! from the last checkpoint and the journal after it.
+//!
+//! events.log, beside the files, says what went wrong and when. Only the compressor writes it: what
+//! other threads know reaches it through the journal (why a track ended) and Recording.failures.
 
 /// Posted to the window when part of a recording fails, or has a problem. wparam is which
 /// (see Recording.failure); lparam is the *Recording (there may be one being finished besides
@@ -266,6 +269,8 @@ pub const Problem = union(enum) {
     // The recording carries on:
     /// Saving progress (checkpoint.bin) failed: the journal grows until it works.
     checkpoint_save: u32,
+    /// Nothing more goes in events.log.
+    events_log: u32,
     /// A file that's done with couldn't be deleted (a recovery can tidy it up).
     delete_file: struct { file: DoneFile, err: u32 },
     /// A track's file couldn't be finished, so the journal was kept (see Compressor.retryable).
@@ -289,6 +294,7 @@ pub const Problem = union(enum) {
             .journal_flush => |err| try w.print("Recording stopped: flushing the journal failed, error {d}", .{err}),
             .next_journal => |err| try w.print("Recording stopped: creating the next journal file failed, error {d}", .{err}),
             .checkpoint_save => |err| try w.print("Saving the recording's progress failed, error {d}", .{err}),
+            .events_log => |err| try w.print("Writing events.log failed, error {d}", .{err}),
             .delete_file => |d| switch (d.file) {
                 .checkpoint => try w.print("Deleting checkpoint.bin failed, error {d}", .{d.err}),
                 .checkpoint_tmp => try w.print("Deleting checkpoint.tmp failed, error {d}", .{d.err}),
@@ -497,6 +503,8 @@ pub const Recording = struct {
         problem: Problem,
         /// The track, or (id 0) the recording, stopped. Otherwise it's carrying on.
         stops: bool,
+        /// When it was reported.
+        qpc: u64 = 0,
         /// The user has seen it. The window's thread's.
         shown: bool = false,
     };
@@ -744,7 +752,9 @@ pub const Recording = struct {
     fn report(r: *Recording, f: Failure) void {
         r.failures_lock.lock();
         defer r.failures_lock.unlock();
-        r.failures.append(r.allocator(), f) catch @panic("out of memory");
+        const reported = r.failures.addOne(r.allocator()) catch @panic("out of memory");
+        reported.* = f;
+        reported.qpc = qpc100ns();
         if (r.hwnd) |hwnd| r.postFailure(hwnd, r.failures.items.len - 1);
     }
 
@@ -848,8 +858,8 @@ pub const AudioPoolSource = struct {
     /// Set when the capture no longer pushes: the writer drains the ring, ends the track and
     /// frees it.
     closed: std.atomic.Value(bool) = .init(false),
-    /// Why it closed: with the recording (see close). Set before `closed`.
-    ends_recording: bool = false,
+    /// Set before `closed` (see close).
+    close_reason: CloseReason = undefined,
     // The writer only.
     started: bool = false,
     seq: u32 = 0,
@@ -934,11 +944,11 @@ pub const AudioPoolSource = struct {
         for (tw.recording.added.items) |*a| if (a.id == tw.id) {
             a.closed = true;
         };
-        tw.ends_recording = why == .recording_end;
+        tw.close_reason = why;
         tw.closed.store(true, .release);
     }
 
-    pub const CloseReason = enum { gone, recording_end };
+    pub const CloseReason = union(enum) { removed, failed: bb.Message, recording_end };
 };
 
 fn ringProblem(e: AudioPool.Error, err: win32.WIN32_ERROR) Problem {
@@ -995,7 +1005,12 @@ fn writerMain(r: *Recording) void {
             }
             wrote = drain(r, tw) or wrote;
             if (closed) {
-                writeChunk(r, .{ .len = 0, .track = tw.id, .seq = tw.seq, .kind = .track_end, .flags = .{ .recording_end = tw.ends_recording }, .capture_qpc = qpc100ns() }, &.{});
+                const why = switch (tw.close_reason) {
+                    .removed => "Removed",
+                    .failed => |*message| message.slice(),
+                    .recording_end => "",
+                };
+                writeChunk(r, .{ .len = @intCast(why.len), .track = tw.id, .seq = tw.seq, .kind = .track_end, .flags = .{ .recording_end = tw.close_reason == .recording_end }, .capture_qpc = qpc100ns() }, &.{why});
                 {
                     r.pool.sources_lock.lock();
                     defer r.pool.sources_lock.unlock();
@@ -1360,10 +1375,35 @@ const OutTrack = struct {
     clipped_samples: u64 = 0,
     /// Float samples that weren't numbers (NaN, infinite): silenced.
     invalid_samples: u64 = 0,
+    /// When its last packet with a good time was captured: 100ns units from the recording's start.
+    received_time: u64 = 0,
+    /// Faults in what the device gave that aren't in events.log yet (see logFaults).
+    received_faults: ReceivedFaults = .{},
     failure: ?FileProblem = null,
     /// Its source is gone (for now: it may be added again, see startTrack). The file stays
     /// open until the recording ends, then is padded with silence to its end.
     ended: bool = false,
+
+    /// Where its file is up to: 100ns units from the recording's start.
+    fn writtenTime(t: *const OutTrack) u64 {
+        return t.frameTime(t.aligner.written);
+    }
+
+    fn frameTime(t: *const OutTrack, frame: u64) u64 {
+        return @intCast(@as(u128, frame) * 10_000_000 / t.start.rate);
+    }
+
+    fn inTime(t: *const OutTrack, corrections: resample.Faults) resample.Faults {
+        return .{ .count = corrections.count, .first = t.frameTime(corrections.first), .last = t.frameTime(corrections.last) };
+    }
+
+    /// When is in 100ns units from the recording's start.
+    const ReceivedFaults = struct {
+        restarts: resample.Faults = .{},
+        discontinuities: resample.Faults = .{},
+        timestamp_errors: resample.Faults = .{},
+        invalid_samples: resample.Faults = .{},
+    };
 };
 
 /// Where the aligner's output goes: 24-bit samples into the track's encoder.
@@ -1412,6 +1452,8 @@ const VideoOut = struct {
     writer: HandleWriter,
     muxer: Muxer,
     counts: Counts = .{},
+    /// Dropped frames that aren't in events.log yet.
+    drops: resample.Faults = .{},
     /// Recovering: the checkpoint's pending fragment, its frames to be added again from the
     /// journal before where the checkpoint was (see refillVideo): from frame `number`,
     /// `frames` of them.
@@ -1457,6 +1499,14 @@ const VideoOut = struct {
         return switch (t.phase) {
             .open, .paused => t.writer.handle,
             .unopened, .ended, .failed => null,
+        };
+    }
+
+    /// When the webcam's picture in the file ends, and what to log if nothing follows it for long.
+    fn shownTo(t: *const VideoOut) struct { []const u8, ?u64 } {
+        return switch (t.muxer.state) {
+            .waiting => .{ "No video", 0 },
+            .started => |s| if (s.rebase) .{ "No video", s.gap } else .{ "No new frame", s.last_time + t.muxer.nominal_duration },
         };
     }
 };
@@ -1508,6 +1558,12 @@ const Compressor = struct {
     /// their effect). They're read again only for the samples of the packets the tracks'
     /// aligners still had queued (see refillRecord).
     processed_seq: u64 = 0,
+    /// events.log. Null if it couldn't be opened or written (reported).
+    events_file: ?win32.HANDLE = null,
+    /// Written since its last flush to the disk.
+    events_unflushed: bool = false,
+    /// How many of Recording.failures are in events.log.
+    failures_logged: usize = 0,
 
     fn allocator(c: *Compressor) std.mem.Allocator {
         return c.recording.allocator();
@@ -1522,6 +1578,7 @@ const Compressor = struct {
     fn note(c: *Compressor, what: Corruption) void {
         if (c.problem == null) c.problem = what;
     }
+
 };
 
 fn compressorMain(r: *Recording) void {
@@ -1559,6 +1616,7 @@ fn follow(c: *Compressor) Corrupt!void {
             checkpoint(c);
         }
         if (step == .progressed) continue;
+        logFailures(c);
         // The writer exited without recording_end (it failed): everything it wrote is read.
         if (r.writer_exited.load(.acquire) and r.progress.load(.acquire) == progress) break;
         switch (@backingInt(win32.WaitForSingleObject(r.compressor_event, 100))) {
@@ -1572,6 +1630,7 @@ fn follow(c: *Compressor) Corrupt!void {
 /// Where the compressor starts: recovering, from the last checkpoint, or the journal's start
 /// if there's none. Returns whether there's a journal file to read.
 fn startCompressor(c: *Compressor) Corrupt!bool {
+    openEvents(c);
     const resume_offset = if (c.recording.recovering) try loadCheckpoint(c) else 0;
     c.oldest_segment = c.segment_index;
     const reading = try openSegmentForReading(c, c.segment_index, resume_offset != 0);
@@ -1619,6 +1678,7 @@ fn finish(c: *Compressor) Corrupt!void {
     if (!c.retryable) {
         removeJournal(r);
     } else if (!r.recovering) r.warn(.kept_journal);
+    closeEvents(c);
     freeTracks(c);
     postFinished(r);
 }
@@ -1638,6 +1698,9 @@ fn completeFiles(c: *Compressor) Corrupt!void {
     const end_qpc = c.end_qpc orelse c.last_write_qpc;
     for (c.tracks.items) |*t| finalizeTrack(c, t, end_qpc);
     for (c.video_tracks.items) |*t| finalizeVideo(c, t, end_qpc);
+    if (c.end_qpc != null) {
+        logEvent(c, end_qpc, null, "Recording stopped", .{});
+    } else if (r.recovering) logEvent(c, end_qpc, null, "The recording was cut off here", .{});
 }
 
 /// With the files complete: the checkpoint goes first, then the journal. Interrupted between
@@ -1657,6 +1720,7 @@ fn removeJournal(r: *Recording) void {
 /// the files from. The files are left as far as they got.
 fn abandon(c: *Compressor) void {
     const r = c.recording;
+    flushEvents(c);
     // Live, the writer stops when the window stops the recording (it got the failure).
     if (r.writer_thread) |t| t.join();
     closeJournal(c);
@@ -1666,8 +1730,123 @@ fn abandon(c: *Compressor) void {
     };
     // As far as they got (freed next).
     for (c.video_tracks.items) |*t| if (t.file()) |f| win32.closeHandle(f);
+    closeEvents(c);
     freeTracks(c);
     postFinished(r);
+}
+
+/// Added to, never rewritten: a recovery adds what it finds after what's there from before the
+/// crash.
+fn openEvents(c: *Compressor) void {
+    const r = c.recording;
+    var path_buf: PathBuf = undefined;
+    const path = joinPath(&path_buf, r.dir, "events.log");
+    const file = win32.CreateFileW(path, win32.FILE_APPEND_DATA, .{ .READ = 1 }, null, .OPEN_ALWAYS, .{ .FILE_ATTRIBUTE_NORMAL = 1 }, null);
+    if (file == win32.INVALID_HANDLE_VALUE) return r.warn(.{ .events_log = @backingInt(win32.GetLastError()) });
+    c.events_file = file;
+}
+
+/// A line in events.log about `file_name`, or (null) the recording.
+fn logEvent(c: *Compressor, qpc: u64, file_name: ?[]const u8, comptime fmt: []const u8, args: anytype) void {
+    var buf: [512]u8 = undefined;
+    var hw: HandleWriter = .init(c.events_file orelse return, &buf);
+    writeEvent(&hw.interface, (qpc -| c.recording.start_qpc) / 10_000, file_name, fmt, args) catch return eventsFailed(c, hw.err.?);
+    c.events_unflushed = true;
+}
+
+fn writeEvent(w: *std.Io.Writer, ms: u64, file_name: ?[]const u8, comptime fmt: []const u8, args: anytype) error{WriteFailed}!void {
+    try w.print("{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}  ", .{ ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000 });
+    if (file_name) |name| try w.print("{s}: ", .{name});
+    try w.print(fmt ++ "\n", args);
+    try w.flush();
+}
+
+/// `what` was missing from a file from `from` to `to` (100ns units from the recording's start),
+/// if that's long enough to matter.
+fn logMissing(c: *Compressor, file_name: []const u8, what: []const u8, from: u64, to: u64) void {
+    // More than starting a source takes, or a slow webcam (5 fps) between frames.
+    const min_missing = 250 * 10_000;
+    if (to < from + min_missing) return;
+    logEvent(c, c.recording.start_qpc + to, file_name, "{s} for the last {d:.2} s", .{ what, @as(f64, @floatFromInt(to - from)) / 10_000_000 });
+}
+
+/// Logs the failures reported since the last time.
+fn logFailures(c: *Compressor) void {
+    const r = c.recording;
+    while (true) : (c.failures_logged += 1) {
+        const f = blk: {
+            r.failures_lock.lock();
+            defer r.failures_lock.unlock();
+            if (c.failures_logged == r.failures.items.len) return;
+            break :blk r.failures.items[c.failures_logged];
+        };
+        const qpc = if (r.recovering) c.last_write_qpc else f.qpc;
+        if (f.id == 0) {
+            logEvent(c, qpc, null, "{f}", .{f.problem});
+        } else if (fileName(c, f.id)) |name| {
+            logEvent(c, qpc, name, "{f}", .{f.problem});
+        } else logEvent(c, qpc, null, "Track {d}: {f}", .{ f.id, f.problem });
+    }
+}
+
+/// Null if the compressor hasn't got to the track's start.
+fn fileName(c: *Compressor, id: u32) ?[]const u8 {
+    for (c.tracks.items) |*t| if (t.id == id) return t.file_name;
+    return if (findVideo(c, id)) |t| t.file_name else null;
+}
+
+fn flushEvents(c: *Compressor) void {
+    logFailures(c);
+    if (!c.events_unflushed) return;
+    c.events_unflushed = false;
+    if (0 == win32.FlushFileBuffers(c.events_file.?)) eventsFailed(c, win32.GetLastError());
+}
+
+fn eventsFailed(c: *Compressor, err: win32.WIN32_ERROR) void {
+    win32.closeHandle(c.events_file.?);
+    c.events_file = null;
+    c.events_unflushed = false;
+    c.recording.warn(.{ .events_log = @backingInt(err) });
+}
+
+fn closeEvents(c: *Compressor) void {
+    flushEvents(c);
+    if (c.events_file) |f| win32.closeHandle(f);
+    c.events_file = null;
+}
+
+/// Logs the track's faults since the last time, a line for each kind however many there were: a
+/// bad device could have one in every packet.
+fn logFaults(c: *Compressor, t: *OutTrack) void {
+    const received = &t.received_faults;
+    logFault(c, t.file_name, received.restarts, "The device started over", .{});
+    logFault(c, t.file_name, received.discontinuities, "Windows said audio was lost", .{});
+    logFault(c, t.file_name, received.timestamp_errors, "Windows said a packet's time was wrong", .{});
+    logFault(c, t.file_name, received.invalid_samples, "A sample wasn't a number, silenced", .{});
+    received.* = .{};
+    const corrections = &t.aligner.corrections;
+    const frames_per_ms = @as(f64, @floatFromInt(t.start.rate)) / 1000;
+    const missing: f64 = @floatFromInt(corrections.missing_frames);
+    const cut: f64 = @floatFromInt(corrections.cut_frames);
+    logFault(c, t.file_name, t.inTime(corrections.missing), "{d:.1} ms of audio missing, filled with silence", .{missing / frames_per_ms});
+    logFault(c, t.file_name, t.inTime(corrections.cut), "{d:.1} ms of audio cut, the device gave more than the time that passed", .{cut / frames_per_ms});
+    logFault(c, t.file_name, t.inTime(corrections.outliers), "A packet's time was wrong, ignored", .{});
+    logFault(c, t.file_name, t.inTime(corrections.resyncs), "Correcting the device's clock skipped", .{});
+    corrections.* = .{};
+}
+
+fn logDroppedFrames(c: *Compressor, t: *VideoOut) void {
+    logFault(c, t.file_name, t.drops, "A frame was dropped, the encoder was busy", .{});
+    t.drops = .{};
+}
+
+fn logFault(c: *Compressor, file_name: []const u8, faults: resample.Faults, comptime fmt: []const u8, args: anytype) void {
+    const first = c.recording.start_qpc + faults.first;
+    const seconds = @as(f64, @floatFromInt(faults.last -| faults.first)) / 10_000_000;
+    if (faults.count == 0) return;
+    if (faults.count == 1) return logEvent(c, first, file_name, fmt, args);
+    if (seconds == 0) return logEvent(c, first, file_name, fmt ++ " ({d} times)", args ++ .{faults.count});
+    logEvent(c, first, file_name, fmt ++ " ({d} times in {d:.2} s)", args ++ .{ faults.count, seconds });
 }
 
 fn closeJournal(c: *Compressor) void {
@@ -1821,6 +2000,7 @@ fn recoverWith(given_dir: [:0]const u16, failures: *std.ArrayList(Recording.Fail
     };
     const result: Recovery = if (recoverJournal(&c)) (if (c.retryable) .incomplete else .finished) else |e| switch (e) {
         error.Corrupt => blk: {
+            logEvent(&c, c.last_write_qpc, null, "Recovering failed: {f}", .{c.problem.?});
             abandon(&c);
             break :blk .{ .corrupt = c.problem.? };
         },
@@ -1977,6 +2157,10 @@ fn checkpoint(c: *Compressor) void {
     // pending video fragments are owed (VideoOut.replay), which a checkpoint here would have
     // to carry, for nothing (recovery removes it all when done).
     if (c.processed_seq != 0) return;
+    // Before what they came from may go.
+    for (c.tracks.items) |*t| logFaults(c, t);
+    for (c.video_tracks.items) |*t| logDroppedFrames(c, t);
+    flushEvents(c);
     for (c.tracks.items) |*t| {
         flushTrack(c, t);
         if (t.file) |f| if (0 == win32.FlushFileBuffers(f))
@@ -2208,7 +2392,10 @@ fn loadCheckpoint(c: *Compressor) Corrupt!u64 {
     const path = joinPath(&path_buf, r.dir, "checkpoint.bin");
     const handle = win32.CreateFileW(path, .{ .FILE_READ_DATA = 1 }, .{ .READ = 1 }, null, .OPEN_EXISTING, .{ .FILE_ATTRIBUTE_NORMAL = 1 }, null);
     if (handle == win32.INVALID_HANDLE_VALUE) {
-        if (win32.GetLastError() == .ERROR_FILE_NOT_FOUND) return 0;
+        if (win32.GetLastError() == .ERROR_FILE_NOT_FOUND) {
+            logRecovering(c);
+            return 0;
+        }
         return c.corrupt(.{ .checkpoint_open = @backingInt(win32.GetLastError()) });
     }
     defer win32.closeHandle(handle);
@@ -2341,6 +2528,7 @@ fn loadCheckpoint(c: *Compressor) Corrupt!u64 {
     // Only now is anything restored known to be what was saved: only now are the files
     // touched. Each carries on from its checkpointed length, what was written after it redone.
     try file.verify();
+    logRecovering(c);
     for (c.tracks.items) |*t| if (t.failure == null) {
         if (reopenAt(c, t.file_name, t.file_len, false)) |h| {
             t.file = h;
@@ -2371,6 +2559,10 @@ fn loadCheckpoint(c: *Compressor) Corrupt!u64 {
             videoFailed(c, t, .recover, @backingInt(win32.GetLastError()), null);
     }
     return header.offset;
+}
+
+fn logRecovering(c: *Compressor) void {
+    logEvent(c, c.last_write_qpc, null, "Recovering: Black Box stopped before the files were finished. Some of what's above may be logged again", .{});
 }
 
 /// The longest file length a checkpoint takes: what a file position holds.
@@ -2532,7 +2724,9 @@ fn processChunk(c: *Compressor, h: journal.Header, payload: []const u8, place: J
             }
         },
         .track_end => {
-            if (findVideo(c, h.track)) |t| {
+            const video = findVideo(c, h.track);
+            if (payload.len > 0) logEvent(c, h.capture_qpc, fileName(c, h.track), "{s}", .{payload});
+            if (video) |t| {
                 switch (t.phase) {
                     .paused, .ended => return c.corrupt(.{ .video_after_end = .{ .track = h.track } }),
                     .failed => {},
@@ -2597,6 +2791,11 @@ fn pushRecord(c: *Compressor, t: *OutTrack, rec: RecordIterator.Item, source: re
     const block_align: usize = t.start.block_align;
     try checkRecordSamples(c, t, rec);
     const sink: TrackSink = .{ .c = c, .t = t };
+    const written_time = t.writtenTime();
+    if (!h.flags.timestamp_error) t.received_time = h.capture_qpc -| c.recording.start_qpc;
+    if (t.aligner.idle()) logMissing(c, t.file_name, "No audio", written_time, t.received_time);
+    const restarts = t.aligner.stats.restarts;
+    const invalid_samples = t.invalid_samples;
     const max = resample.Aligner.maxPacketFrames(rate);
     var offset: u32 = 0;
     while (offset < h.frames) {
@@ -2616,6 +2815,11 @@ fn pushRecord(c: *Compressor, t: *OutTrack, rec: RecordIterator.Item, source: re
         }, sink);
         offset += n;
     }
+    const at = @max(t.received_time, written_time);
+    t.received_faults.restarts.add(at, t.aligner.stats.restarts - restarts);
+    t.received_faults.invalid_samples.add(at, t.invalid_samples - invalid_samples);
+    if (h.flags.discontinuity) t.received_faults.discontinuities.add(at, 1);
+    if (h.flags.timestamp_error) t.received_faults.timestamp_errors.add(at, 1);
     if (!h.flags.timestamp_error and t.first_frame_qpc == 0) t.first_frame_qpc = h.capture_qpc;
 }
 
@@ -2735,10 +2939,11 @@ fn startTrack(c: *Compressor, h: journal.Header, payload: []const u8) Corrupt!vo
     const disposition: win32.FILE_CREATION_DISPOSITION = if (c.recording.recovering) .CREATE_ALWAYS else .CREATE_NEW;
     const file = win32.CreateFileW(path, .{ .FILE_WRITE_DATA = 1 }, .{ .READ = 1 }, null, disposition, .{ .FILE_ATTRIBUTE_NORMAL = 1 }, null);
     if (file == win32.INVALID_HANDLE_VALUE) {
-        trackFailed(c, &t, .create, win32.GetLastError());
-    } else {
-        t.file = file;
+        const err = win32.GetLastError();
+        c.tracks.append(gpa, t) catch @panic("out of memory");
+        return trackFailed(c, &c.tracks.items[c.tracks.items.len - 1], .create, err);
     }
+    t.file = file;
     c.tracks.append(gpa, t) catch @panic("out of memory");
 }
 
@@ -2838,11 +3043,12 @@ fn startVideo(c: *Compressor, h: journal.Header, payload: []const u8) Corrupt!vo
     const disposition: win32.FILE_CREATION_DISPOSITION = if (c.recording.recovering) .CREATE_ALWAYS else .CREATE_NEW;
     const file = win32.CreateFileW(path, .{ .FILE_WRITE_DATA = 1 }, .{ .READ = 1 }, null, disposition, .{ .FILE_ATTRIBUTE_NORMAL = 1 }, null);
     if (file == win32.INVALID_HANDLE_VALUE) {
-        videoFailed(c, &t, .create, @backingInt(win32.GetLastError()), null);
-    } else {
-        t.phase = .open;
-        t.writer.handle = file;
+        const err = win32.GetLastError();
+        c.video_tracks.append(gpa, t) catch @panic("out of memory");
+        return videoFailed(c, &c.video_tracks.items[c.video_tracks.items.len - 1], .create, @backingInt(err), null);
     }
+    t.phase = .open;
+    t.writer.handle = file;
     c.video_tracks.append(gpa, t) catch @panic("out of memory");
 }
 
@@ -2887,6 +3093,7 @@ fn pushFrame(c: *Compressor, t: *VideoOut, rec: RecordIterator.Item, place: Jour
     if (t.counts.refused) |r| {
         if (frame.refused < r) return c.corrupt(.{ .video_refused = .{ .track = t.id, .refused = frame.refused, .before = r } });
         t.counts.dropped_frames += frame.refused - r;
+        t.drops.add(h.capture_qpc -| c.recording.start_qpc, frame.refused - r);
     }
     t.counts.next_number = h.first_frame + 1;
     t.counts.refused = frame.refused;
@@ -2898,13 +3105,19 @@ fn pushFrame(c: *Compressor, t: *VideoOut, rec: RecordIterator.Item, place: Jour
     }
     const tag: VideoOut.FrameStart = .{ .place = place, .number = h.first_frame, .counts = before };
     const decode_time = @as(i64, @bitCast(frame.decode_qpc)) - @as(i64, @intCast(start_qpc));
-    t.muxer.add(c.allocator(), &t.writer.interface, h264, h.capture_qpc - start_qpc, decode_time, h.flags.keyframe, tag) catch |err| switch (err) {
+    const time = h.capture_qpc - start_qpc;
+    const what, const shown_to = t.shownTo();
+    t.muxer.add(c.allocator(), &t.writer.interface, h264, time, decode_time, h.flags.keyframe, tag) catch |err| switch (err) {
         error.WriteFailed => return videoFailed(c, t, .write, @backingInt(t.writer.err.?), h.first_frame),
         error.BadStream => return videoFailed(c, t, .mux, @intFromEnum(FileProblem.MuxError.bad_stream), h.first_frame),
         error.BadSps => return videoFailed(c, t, .mux, @intFromEnum(FileProblem.MuxError.bad_sps), h.first_frame),
         error.OutOfOrder => return videoFailed(c, t, .mux, @intFromEnum(FileProblem.MuxError.out_of_order), h.first_frame),
         error.BadTiming => return videoFailed(c, t, .mux, @intFromEnum(FileProblem.MuxError.bad_timing), h.first_frame),
     };
+    // Otherwise it's still waiting for a keyframe.
+    if (t.muxer.state == .started and !t.muxer.state.started.rebase) {
+        if (shown_to) |from| logMissing(c, t.file_name, what, from, time);
+    }
 }
 
 /// Recovering: a video chunk from before where the checkpoint was, for the frames of the
@@ -2934,9 +3147,13 @@ fn checkReplayed(c: *Compressor) Corrupt!void {
 /// track that never had a keyframe has nothing to play: its empty file goes, and that's
 /// reported.
 fn finalizeVideo(c: *Compressor, t: *VideoOut, end_qpc: u64) void {
+    logDroppedFrames(c, t);
     const file = t.file() orelse return;
     if (t.muxer.state == .waiting) return videoFailed(c, t, .mux, @intFromEnum(FileProblem.MuxError.no_keyframe), null);
-    if (finishVideoFile(c, t, file, end_qpc -| c.recording.start_qpc)) |err| return videoFailed(c, t, .finish, @backingInt(err), null);
+    const end = end_qpc -| c.recording.start_qpc;
+    const what, const shown_to = t.shownTo();
+    if (shown_to) |from| logMissing(c, t.file_name, what, from, end);
+    if (finishVideoFile(c, t, file, end)) |err| return videoFailed(c, t, .finish, @backingInt(err), null);
     win32.closeHandle(file);
     t.phase = .ended;
 }
@@ -3025,6 +3242,7 @@ fn videoFailed(c: *Compressor, t: *VideoOut, action: FileProblem.Action, err: u3
     t.phase = .{ .failed = problem };
     if (problem.retryable()) c.retryable = true;
     c.recording.fail(t.id, if (action == .mux) .{ .video_mux = .{ .err = @enumFromInt(err), .frame = frame } } else .{ .track_file = problem });
+    logFailures(c);
     if (file) |f| {
         // As far as it got is good: finished, as at its end, when the frames were the trouble.
         // If finishing (or the flush) fails too, the file is as far as it got, and that's
@@ -3032,7 +3250,10 @@ fn videoFailed(c: *Compressor, t: *VideoOut, action: FileProblem.Action, err: u3
         const finish_err: ?win32.WIN32_ERROR = if (action == .mux and t.muxer.state == .started)
             finishVideoFile(c, t, f, null)
         else if (0 == win32.FlushFileBuffers(f)) win32.GetLastError() else null;
-        if (finish_err) |e| c.recording.report(.{ .id = t.id, .problem = .{ .track_file = .{ .action = .finish, .err = @backingInt(e) } }, .stops = false });
+        if (finish_err) |e| {
+            c.recording.report(.{ .id = t.id, .problem = .{ .track_file = .{ .action = .finish, .err = @backingInt(e) } }, .stops = false });
+            logFailures(c);
+        }
         win32.closeHandle(f);
         // Nothing written (it failed before its first keyframe): no empty file left.
         if (t.muxer.state == .waiting) removeEmptyVideo(c, t);
@@ -3045,6 +3266,7 @@ fn trackFailed(c: *Compressor, t: *OutTrack, action: FileProblem.Action, err: wi
     t.failure = .{ .action = action, .err = @backingInt(err) };
     if (t.failure.?.retryable()) c.retryable = true;
     c.recording.fail(t.id, .{ .track_file = t.failure.? });
+    logFailures(c);
 }
 
 fn encodeStaged(c: *Compressor, t: *OutTrack) void {
@@ -3078,7 +3300,9 @@ fn flushTrack(c: *Compressor, t: *OutTrack) void {
 /// track ends with the recording, then the rest written, the header completed (lengths,
 /// tags), and all of it on the disk.
 fn finalizeTrack(c: *Compressor, t: *OutTrack, end_qpc: u64) void {
+    if (t.aligner.idle()) logMissing(c, t.file_name, "No audio", t.writtenTime(), end_qpc -| c.recording.start_qpc);
     t.aligner.finish(c.kernel, end_qpc, TrackSink{ .c = c, .t = t });
+    logFaults(c, t);
     encodeStaged(c, t);
     flushTrack(c, t);
     const file = t.file orelse return;
@@ -3524,7 +3748,7 @@ const Sim = struct {
             for (st.spans) |span| if (tick_n + 1 == span[1]) {
                 // Gone: what it gave, then its end.
                 writeAudio(r, st);
-                writeChunk(r, .{ .len = 0, .track = st.id, .seq = st.seq, .kind = .track_end }, &.{});
+                writeChunk(r, .{ .len = "Removed".len, .track = st.id, .seq = st.seq, .kind = .track_end, .capture_qpc = s.start_qpc + (@as(u64, tick_n) + 1) * 100_000 }, &.{"Removed"});
                 st.seq += 1;
             };
         }
@@ -3611,7 +3835,7 @@ const Sim = struct {
         for (v.spans) |span| if (tick_n + 1 == span[1]) {
             // Gone: what it gave, then its end.
             writeRecords(r, v.id, &v.seq, &v.pending, .video);
-            writeChunk(r, .{ .len = 0, .track = v.id, .seq = v.seq, .kind = .track_end }, &.{});
+            writeChunk(r, .{ .len = "Removed".len, .track = v.id, .seq = v.seq, .kind = .track_end, .capture_qpc = s.start_qpc + (@as(u64, tick_n) + 1) * 100_000 }, &.{"Removed"});
             v.seq += 1;
         };
     }
@@ -3867,7 +4091,10 @@ fn crashAndRecover(gpa: std.mem.Allocator, kernel: *const resample.Kernel, root:
         last_tick = tick;
         try sim.tick(r, tick);
         if (tick % flush_every == 0) flushSegment(r);
-        if (tick % compressor_every == 0) _ = try advance(&c, r.progress.load(.acquire));
+        if (tick % compressor_every == 0) {
+            _ = try advance(&c, r.progress.load(.acquire));
+            logFailures(&c);
+        }
         if (tick > 0 and tick % checkpoint_every == 0) checkpoint(&c);
         if (cp.when(.{ .tick = tick, .writer_segment = r.segment_index, .compressor_segment = c.segment_index, .oldest_segment = c.oldest_segment })) {
             copyTestDir(a_dir, b_dir);
@@ -3907,7 +4134,9 @@ fn crashAndRecover(gpa: std.mem.Allocator, kernel: *const resample.Kernel, root:
             try completeFiles(&c);
             copyTestDir(a_dir, b_dir);
             removeJournal(r);
+            closeEvents(&c);
             freeTracks(&c);
+            try expectSimEvents(gpa, a_dir);
         },
     }
     r.allocator().free(c.chunk);
@@ -3923,10 +4152,83 @@ fn crashAndRecover(gpa: std.mem.Allocator, kernel: *const resample.Kernel, root:
     defer test_crash_copy = null;
     try expectRecovered(gpa, b_dir, testCopyAtFirstCheckpoint);
     try expectSameFiles(gpa, a_dir, .live, b_dir);
+    try expectSameTrackEvents(gpa, a_dir, b_dir);
     try expectCamCarriedOn(gpa, a_dir, last_tick);
     if (test_crash_copy.?.copied) {
         try expectRecovered(gpa, c_dir, null);
         try expectSameFiles(gpa, a_dir, .live, c_dir);
+        try expectSameTrackEvents(gpa, a_dir, c_dir);
+    }
+}
+
+fn readTestEvents(gpa: std.mem.Allocator, dir: [:0]const u16) []u8 {
+    var path_buf: PathBuf = undefined;
+    return readTestFile(gpa, joinPath(&path_buf, dir, "events.log"));
+}
+
+/// The whole session's events.log.
+fn expectSimEvents(gpa: std.mem.Allocator, dir: [:0]const u16) !void {
+    const log = readTestEvents(gpa, dir);
+    defer gpa.free(log);
+    errdefer std.debug.print("{s}", .{log});
+    // What failed has the real time, which the session's isn't.
+    const expected = [_][]const u8{
+        "00:00:00.508  Cam.mp4: No video for the last 0.51 s",
+        "00:00:00.999  Output.flac: No audio for the last 1.00 s",
+        "00:00:01.350  Output.flac: Windows said a packet's time was wrong (2 times in 0.37 s)",
+        "00:00:02.090  Output.flac: Windows said a packet's time was wrong",
+        "00:00:02.460  Output.flac: Windows said a packet's time was wrong",
+        "00:00:02.639  Cam.mp4: A frame was dropped, the encoder was busy (3 times)",
+        "00:00:03.049  Mic B.flac: Windows said audio was lost",
+        "00:00:02.829  Output.flac: Windows said a packet's time was wrong (2 times in 0.37 s)",
+        "00:00:03.500  Output.flac: Removed",
+        "00:00:02.995  Mic B.flac: 50.0 ms of audio missing, filled with silence",
+        "00:00:04.000  Cam.mp4: Removed",
+        "  Cam (2).mp4: The video encoder's parameter set (SPS) can't be read (frame 0)",
+        "00:00:04.999  Mic B.flac: The device started over",
+        "00:00:05.500  Output.flac: No audio for the last 2.00 s",
+        "00:00:05.570  Output.flac: Windows said a packet's time was wrong",
+        "00:00:06.000  Cam (2).mp4: Removed",
+        "00:00:05.939  Output.flac: Windows said a packet's time was wrong",
+        "00:00:06.400  Cam (3).mp4: Removed",
+        "00:00:06.508  Cam (4).mp4: No video for the last 6.51 s",
+        "  Cam (4).mp4: The video encoder gave a frame decoded no later than the one before it (frame 13)",
+        "00:00:06.310  Output.flac: Windows said a packet's time was wrong (2 times in 0.37 s)",
+        "00:00:07.200  Cam (4).mp4: Removed",
+        "00:00:07.049  Output.flac: Windows said a packet's time was wrong",
+        "00:00:07.318  Cam.mp4: No video for the last 3.27 s",
+        "00:00:07.800  Cam.mp4: Removed",
+        "00:00:08.000  Mic A.flac: Removed",
+        "00:00:08.000  Mic B.flac: Removed",
+        "00:00:08.000  Output.flac: Removed",
+        "00:00:07.419  Output.flac: Windows said a packet's time was wrong (2 times in 0.37 s)",
+        "  Cam (3).mp4: The webcam recorded no keyframe, so no video: its file was removed",
+        "  Recording stopped",
+    };
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    for (expected) |e| {
+        errdefer std.debug.print("expected: {s}\n", .{e});
+        try std.testing.expect(std.mem.endsWith(u8, lines.next().?, e));
+    }
+    try std.testing.expectEqualStrings("", lines.rest());
+}
+
+/// A recovery logs the same stretches with no audio or video, and the same tracks' ends, whether
+/// before or after the crash.
+fn expectSameTrackEvents(gpa: std.mem.Allocator, live_dir: [:0]const u16, recovered_dir: [:0]const u16) !void {
+    const live = readTestEvents(gpa, live_dir);
+    defer gpa.free(live);
+    const recovered = readTestEvents(gpa, recovered_dir);
+    defer gpa.free(recovered);
+    errdefer std.debug.print("live:\n{s}\nrecovered:\n{s}", .{ live, recovered });
+    try std.testing.expect(std.mem.indexOf(u8, recovered, "Recovering: ") != null);
+    for ([_][]const u8{ live, recovered }, [_][]const u8{ recovered, live }) |from, in| {
+        var lines = std.mem.splitScalar(u8, from, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, ": No ") == null and !std.mem.endsWith(u8, line, ": Removed")) continue;
+            errdefer std.debug.print("only in one: {s}\n", .{line});
+            try std.testing.expect(std.mem.indexOf(u8, in, line) != null);
+        }
     }
 }
 
@@ -4122,7 +4424,7 @@ fn expectCamCarriedOn(gpa: std.mem.Allocator, dir: [:0]const u16, last_tick: u32
     if (reached(v.spans[4][1], last_tick)) try std.testing.expect(last_filler);
 }
 /// Both folders hold the same FLAC and MP4 files, byte for byte (aside from the crashed one's
-/// FLAC RECOVERED tags), and nothing else: no journal or checkpoint left.
+/// FLAC RECOVERED tags), and nothing else but events.log: no journal or checkpoint left.
 fn expectSameFiles(gpa: std.mem.Allocator, a_dir: [:0]const u16, a_kind: enum { live, recovered }, b_dir: [:0]const u16) !void {
     const a_tag: u8 = switch (a_kind) {
         .live => '0',
@@ -4144,6 +4446,8 @@ fn expectSameFiles(gpa: std.mem.Allocator, a_dir: [:0]const u16, a_kind: enum { 
     try std.testing.expect(names.items.len > 0);
     for (names.items) |name| {
         errdefer std.debug.print("file: {s}\n", .{name});
+        // How they were made, which isn't the same (see expectSameTrackEvents).
+        if (std.mem.eql(u8, name, "events.log")) continue;
         const is_mp4 = std.mem.endsWith(u8, name, ".mp4");
         try std.testing.expect(is_mp4 or std.mem.endsWith(u8, name, ".flac"));
         var pa: PathBuf = undefined;
@@ -4382,6 +4686,96 @@ test "without room for the next journal file, what's recorded is still finished"
     try freeTestRecording(r);
 }
 
+test "without events.log the recording carries on, and says so once" {
+    global_gpa = std.testing.allocator;
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+    // Read-only, so it can't be opened.
+    makeTestFile(root, "events.log", win32.FILE_ATTRIBUTE_READONLY);
+    var path_buf: PathBuf = undefined;
+    defer if (0 == win32.SetFileAttributesW(joinPath(&path_buf, root, "events.log"), win32.FILE_ATTRIBUTE_NORMAL)) win32.panicWin32("SetFileAttributes", win32.GetLastError());
+
+    const r = testRecording(root, false);
+    var c: Compressor = .{ .recording = r, .chunk = &.{}, .kernel = undefined };
+    openEvents(&c);
+    logEvent(&c, 0, null, "Lost", .{});
+    flushEvents(&c);
+    closeEvents(&c);
+    try std.testing.expectEqual(1, r.failures.items.len);
+    try std.testing.expectEqual(Problem{ .events_log = @backingInt(win32.ERROR_ACCESS_DENIED) }, r.failures.items[0].problem);
+    try std.testing.expect(!r.failures.items[0].stops);
+    try freeTestRecording(r);
+}
+
+test "an event is logged with its time, and a failure once" {
+    global_gpa = std.testing.allocator;
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+    const r = testRecording(root, false);
+    r.start_qpc = 5;
+    var c: Compressor = .{ .recording = r, .chunk = &.{}, .kernel = undefined };
+    openEvents(&c);
+    logEvent(&c, r.start_qpc + (((27 * 60 + 3) * 60 + 4) * 1000 + 56) * 10_000, null, "Late", .{});
+    r.warn(.{ .checkpoint_save = 5 });
+    r.fail(7, .{ .track_file = .{ .action = .write, .err = 6 } });
+    logFailures(&c);
+    logFailures(&c);
+    closeEvents(&c);
+    const log = readTestEvents(std.testing.allocator, root);
+    defer std.testing.allocator.free(log);
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    try std.testing.expectEqualStrings("27:03:04.056  Late", lines.next().?);
+    try std.testing.expect(std.mem.endsWith(u8, lines.next().?, "  Saving the recording's progress failed, error 5"));
+    try std.testing.expect(std.mem.endsWith(u8, lines.next().?, "  Track 7: Writing the recording file failed, error 6"));
+    try std.testing.expectEqualStrings("", lines.rest());
+    try freeTestRecording(r);
+}
+
+test "a file that can't be created is named, and each kind of fault has its own time" {
+    global_gpa = std.testing.allocator;
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+    const r = testRecording(root, false);
+    var c: Compressor = .{ .recording = r, .chunk = &.{}, .kernel = undefined };
+    openEvents(&c);
+    // Its file is there already.
+    const name = "events.log";
+    const start: journal.TrackStart = .{
+        .sample = .i16,
+        .channels = 1,
+        .block_align = 2,
+        .rate = 48000,
+        .device_format_known = 0,
+        .device_sample = 0,
+        .device_bits = 0,
+        .device_rate = 0,
+        .device_channels = 0,
+        .raw = 0,
+        .device_name_len = 0,
+        .file_name_len = name.len,
+    };
+    try startTrack(&c, .{ .len = 0, .track = 1, .seq = 0, .kind = .track_start }, std.mem.asBytes(&start) ++ name);
+    const t = &c.tracks.items[0];
+    t.received_faults.timestamp_errors.add(10_000_000, 1);
+    t.received_faults.discontinuities.add(25_000_000, 1);
+    t.received_faults.discontinuities.add(30_000_000, 2);
+    logFaults(&c, t);
+    logFaults(&c, t);
+    closeEvents(&c);
+    freeTracks(&c);
+    const log = readTestEvents(std.testing.allocator, root);
+    defer std.testing.allocator.free(log);
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    try std.testing.expect(std.mem.endsWith(u8, lines.next().?, "  events.log: Creating the recording file failed, error 80"));
+    try std.testing.expectEqualStrings("00:00:02.500  events.log: Windows said audio was lost (3 times in 0.50 s)", lines.next().?);
+    try std.testing.expectEqualStrings("00:00:01.000  events.log: Windows said a packet's time was wrong", lines.next().?);
+    try std.testing.expectEqualStrings("", lines.rest());
+    try freeTestRecording(r);
+}
+
 test "a checkpoint that has a failure ends its retries, so a recovery doesn't save one" {
     global_gpa = std.testing.allocator;
     var root_buf: PathBuf = undefined;
@@ -4462,6 +4856,14 @@ test "a recording starts and stops, or says why it couldn't start" {
     dir_buf[r.dir.len] = 0;
     const dir = dir_buf[0..r.dir.len :0];
     try std.testing.expect(hasTestJournal(dir));
+    const info: TrackInfo = .{
+        .media = .{ .audio = .{ .input = .{ .sample = .i16, .channels = 1, .rate = 48000, .block_align = 2 }, .device_format = null, .raw = false } },
+        .device_id = "mic",
+        .device_name = "Mic",
+    };
+    r.addTrack(1, info).?.close(.{ .failed = .init("The microphone was disconnected", .{}) });
+    r.addTrack(2, info).?.close(.removed);
+    r.addTrack(3, info).?.close(.recording_end);
     r.stop();
     var msg: win32.MSG = undefined;
     while (true) switch (win32.GetMessageW(&msg, hwnd, failed_msg, finished_msg)) {
@@ -4478,7 +4880,17 @@ test "a recording starts and stops, or says why it couldn't start" {
             if (debug_allocator.deinit() == .leak) std.debug.panic("the recording leaked memory", .{});
         }
     }.check);
-    // Nothing was recorded, and its journal and lock are gone.
+    const log = readTestEvents(std.testing.allocator, dir);
+    defer std.testing.allocator.free(log);
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    for ([_][]const u8{ "  Mic.flac: The microphone was disconnected", "  Mic.flac: Removed", "  Recording stopped" }) |event|
+        try std.testing.expect(std.mem.endsWith(u8, lines.next().?, event));
+    try std.testing.expectEqualStrings("", lines.rest());
+    for ([_][]const u8{ "events.log", "Mic.flac" }) |name| {
+        var path_buf: PathBuf = undefined;
+        if (0 == win32.DeleteFileW(joinPath(&path_buf, dir, name))) win32.panicWin32("DeleteFile(test)", win32.GetLastError());
+    }
+    // Its journal and lock are gone.
     if (0 == win32.RemoveDirectoryW(dir)) win32.panicWin32("RemoveDirectory(test)", win32.GetLastError());
 }
 

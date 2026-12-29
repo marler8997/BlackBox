@@ -53,7 +53,8 @@ pub const Kind = enum(u8) {
     /// Audio, as the capture delivered it: the payload is Records, each followed by its
     /// samples. The header's frames, first_frame and capture_qpc sum up the records.
     audio = 2,
-    /// The track ends: nothing more comes for it. No payload.
+    /// The track ends: nothing more comes for it. Payload: why, as text for events.log (none if it
+    /// ended with the recording).
     track_end = 3,
     /// The recording ends: the journal's last chunk. No payload.
     recording_end = 4,

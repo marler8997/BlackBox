@@ -129,6 +129,36 @@ test "drift scenarios" {
     }
 }
 
+test "a correction is placed where it is, even if the device goes before it's made" {
+    const gpa = std.testing.allocator;
+    const kernel = try gpa.create(resample.Kernel);
+    defer gpa.destroy(kernel);
+    kernel.init();
+    const buffers: resample.Aligner.Buffers = try .init(gpa, 1, rate);
+    defer buffers.deinit(gpa);
+    var aligner: resample.Aligner = .init(1, rate, buffers, start_qpc);
+    var out: Sink = .{ .gpa = gpa };
+    defer out.samples.deinit(gpa);
+    // 100 ms lost at 1.5 s, and the device gone at 1.7 s: less after it than is looked ahead.
+    for (0..170) |i| {
+        if (i >= 150 and i < 160) continue;
+        aligner.pushSamples(kernel, .{
+            .frames = packet,
+            .first_frame = i * packet,
+            .capture_qpc = start_qpc + i * packet * qpc_per_s / rate,
+            .source = .{ .position = 0, .seq = i },
+        }, &@as([packet]f32, @splat(0.5)), &out);
+    }
+    try std.testing.expectEqual(0, aligner.corrections.missing.count);
+    aligner.endSegment(kernel, &out);
+    try std.testing.expectEqual(1, aligner.stats.gaps);
+    const c = aligner.corrections.missing;
+    try std.testing.expectEqual(1, c.count);
+    // What's held back for the correction isn't written yet: a few milliseconds.
+    errdefer std.debug.print("placed at frame {d}\n", .{c.first});
+    try std.testing.expect(c.first <= 150 * packet and c.first > 149 * packet);
+}
+
 fn run(gpa: std.mem.Allocator, kernel: *const resample.Kernel, reference: []const f32, sc: Scenario) !void {
     var rng: std.Random.DefaultPrng = .init(7);
     const random = rng.random();

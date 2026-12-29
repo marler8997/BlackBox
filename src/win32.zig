@@ -856,7 +856,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
                     // Failed while recording: its track ends now, all it captured in its
                     // file, rather than staying open (a webcam's last fragment unwritten would
                     // keep the journal from being freed after it).
-                    .failed => stopTrack(c),
+                    .failed => |message| stopTrack(c, .{ .failed = message }),
                     .starting => {},
                 };
                 win32.invalidateHwnd(hwnd);
@@ -1179,9 +1179,9 @@ fn startTrack(w: *Window, c: Capture) void {
 }
 
 /// Stops recording a capture's track (see requestStop and finishStop).
-fn stopTrack(c: Capture) void {
+fn stopTrack(c: Capture, why: record.AudioPoolSource.CloseReason) void {
     requestStop(c);
-    finishStop(c, webcam.Capture.drainDeadline(), .gone);
+    finishStop(c, webcam.Capture.drainDeadline(), why);
 }
 
 /// A webcam's encoder is drained into its track before it stops, so the frames it holds reach
@@ -1216,7 +1216,7 @@ const Removing = struct {
 
     /// Its track ends now, the drain done or not (past `deadline`), and its thread stops.
     fn finish(rm: *Removing, deadline: u64) void {
-        finishStop(.{ .video = rm.capture }, deadline, .gone);
+        finishStop(.{ .video = rm.capture }, deadline, .removed);
         rm.capture.requestStop();
         rm.stopping = true;
     }
@@ -1277,7 +1277,7 @@ fn syncCaptures(w: *Window) void {
         } else {
             switch (c) {
                 .audio => {
-                    stopTrack(c);
+                    stopTrack(c, .removed);
                     c.destroy();
                 },
                 // Drains and stops without holding up the window.
