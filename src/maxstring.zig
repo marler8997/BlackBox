@@ -22,12 +22,18 @@ pub fn StringPart(comptime encoding: Encoding) type {
 
 fn maxLen(comptime encoding: Encoding, Type: type) usize {
     switch (@typeInfo(Type)) {
-        .int => |info| {
-            if (info.bits == 8 and info.signedness == .unsigned) return 3;
-            if (info.bits == 16 and info.signedness == .unsigned) return 6;
-            if (info.bits == 32 and info.signedness == .unsigned) return 10;
-            if (info.bits == 32 and info.signedness == .signed) return 11;
-            if (info.bits == 64 and info.signedness == .unsigned) return 20;
+        .int => |info| switch (info.signedness) {
+            .unsigned => switch (info.bits) {
+                8 => return 3,
+                16 => return 6,
+                32 => return 10,
+                64 => return 20,
+                else => {},
+            },
+            .signed => switch (info.bits) {
+                32 => return 11,
+                else => {},
+            },
         },
         .@"enum" => |info| {
             var max_name: usize = 0;

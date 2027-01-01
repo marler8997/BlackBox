@@ -117,21 +117,16 @@ pub fn listDevices(gpa: std.mem.Allocator, endpoint: Endpoint) void {
             // Absent (VT_EMPTY) when the driver doesn't say.
             if (v.vt != win32.VT_UI4) break :blk null;
             const ff: i32 = @bitCast(v.Anonymous.ulVal);
-            break :blk if (ff == @intFromEnum(win32.Speakers))
-                .speakers
-            else if (ff == @intFromEnum(win32.Headphones))
-                .headphones
-            else if (ff == @intFromEnum(win32.Headset))
-                .headset
-            else if (ff == @intFromEnum(win32.Handset))
-                .handset
-            else if (ff == @intFromEnum(win32.Microphone))
-                .microphone
-            else if (ff == @intFromEnum(win32.DigitalAudioDisplayDevice))
-                .display
-            else
+            break :blk switch (ff) {
+                @intFromEnum(win32.Speakers) => .speakers,
+                @intFromEnum(win32.Headphones) => .headphones,
+                @intFromEnum(win32.Headset) => .headset,
+                @intFromEnum(win32.Handset) => .handset,
+                @intFromEnum(win32.Microphone) => .microphone,
+                @intFromEnum(win32.DigitalAudioDisplayDevice) => .display,
                 // Line level, S/PDIF, digital passthrough, network, unknown: nothing to draw.
-                null;
+                else => null,
+            };
         };
 
         bb.addDevice(.{
@@ -450,14 +445,16 @@ pub const Capture = struct {
     fn check(c: *Capture, hr: win32.HRESULT, comptime what: []const u8) error{Failed}!void {
         if (!hr.failed) return;
         const noun = c.endpoint.noun();
-        if (hr == hresult_not_found) return c.fail("The {s} isn't connected", .{noun});
-        if (hr == win32.E_ACCESSDENIED) return switch (c.endpoint) {
-            .microphone => c.fail("Windows is blocking microphone access, see Settings > Privacy > Microphone", .{}),
-            .output => c.fail("Windows denied access to the output", .{}),
+        return switch (hr) {
+            hresult_not_found => c.fail("The {s} isn't connected", .{noun}),
+            win32.E_ACCESSDENIED => switch (c.endpoint) {
+                .microphone => c.fail("Windows is blocking microphone access, see Settings > Privacy > Microphone", .{}),
+                .output => c.fail("Windows denied access to the output", .{}),
+            },
+            win32.AUDCLNT_E_DEVICE_INVALIDATED => c.fail("The {s} was disconnected", .{noun}),
+            win32.AUDCLNT_E_DEVICE_IN_USE => c.fail("Another app is using the {s} exclusively", .{noun}),
+            else => c.fail(what ++ " failed for the {s}, error 0x{X:0>8}", .{ noun, @as(u32, @bitCast(hr)) }),
         };
-        if (hr == win32.AUDCLNT_E_DEVICE_INVALIDATED) return c.fail("The {s} was disconnected", .{noun});
-        if (hr == win32.AUDCLNT_E_DEVICE_IN_USE) return c.fail("Another app is using the {s} exclusively", .{noun});
-        return c.fail(what ++ " failed for the {s}, error 0x{X:0>8}", .{ noun, @as(u32, @bitCast(hr)) });
     }
 };
 
@@ -547,36 +544,48 @@ fn capture(c: *Capture) error{Failed}!void {
         _ = s.Stop();
         _ = s.IUnknown.Release();
     };
-    var last_qpc = record.qpc100ns();
+    const start_qpc = record.qpc100ns();
     try c.check(client.Start(), "Starting");
     defer _ = client.Stop();
     // A format sampleType knows, so audioFormat does too.
     c.format = audioFormat(f).?;
     c.input = .{ .sample = sample, .channels = @intCast(f.nChannels), .rate = f.nSamplesPerSec, .block_align = f.nBlockAlign };
     c.setStatus(.live);
+    try readPackets(c, capture_client, data_event, start_qpc);
+}
 
+/// From the started device to the meter and the recorder. Returns when stopped (stop_event), or
+/// fails.
+fn readPackets(c: *Capture, capture_client: *win32.IAudioCaptureClient, data_event: win32.HANDLE, start_qpc: u64) error{Failed}!void {
+    const input = &c.input;
     // Sized by the device's channels: allocated once per capture.
-    const filters = c.gpa.alloc(KWeighting, f.nChannels) catch @panic("out of memory");
+    const filters = c.gpa.alloc(KWeighting, input.channels) catch @panic("out of memory");
     defer c.gpa.free(filters);
-    @memset(filters, .init(@floatFromInt(f.nSamplesPerSec)));
-    const frame = c.gpa.alloc(f32, f.nChannels) catch @panic("out of memory");
+    @memset(filters, .init(@floatFromInt(input.rate)));
+    const frame = c.gpa.alloc(f32, input.channels) catch @panic("out of memory");
     defer c.gpa.free(frame);
-    var levels: Levels = .{ .frames_per_bucket = f.nSamplesPerSec * bb.Meter.bucket_ms / 1000, .filters = filters, .frame = frame };
+    var levels: Levels = .{ .frames_per_bucket = input.rate * bb.Meter.bucket_ms / 1000, .filters = filters, .frame = frame };
     const handles = [_]?win32.HANDLE{ c.stop_event, data_event };
+    var last_qpc = start_qpc;
+    // The device delivers a packet every ~10ms even in silence; this long without one means it
+    // stopped.
+    const stall_ms = 2000;
+    // A device that stopped may still wake us, with no packet.
+    var empty_since: ?u64 = null;
     while (true) {
-        // The device delivers a packet every ~10ms even in silence; two seconds without one
-        // means it stopped.
-        const result = win32.WaitForMultipleObjects(handles.len, &handles, 0, 2000);
+        const result = win32.WaitForMultipleObjects(handles.len, &handles, 0, stall_ms);
         switch (@intFromEnum(result)) {
             0 => return, // stop_event
             1 => {},
             @intFromEnum(win32.WAIT_TIMEOUT) => return c.fail("The {s} stopped sending audio", .{c.endpoint.noun()}),
             else => win32.panicWin32("WaitForMultipleObjects", win32.GetLastError()),
         }
+        var empty = true;
         while (true) {
             var packet_frames: u32 = undefined;
             try c.check(capture_client.GetNextPacketSize(&packet_frames), "Reading");
             if (packet_frames == 0) break;
+            empty = false;
             var data: ?*u8 = null;
             var frames: u32 = undefined;
             var flags: u32 = undefined;
@@ -594,8 +603,8 @@ fn capture(c: *Capture) error{Failed}!void {
             }
             // TODO: show lost audio on the track (recording.json counts it: gaps, gap_frames).
             const silent = flags & @as(u32, @bitCast(win32.AUDCLNT_BUFFERFLAGS_SILENT)) != 0;
-            const bytes: ?[]const u8 = if (silent) null else @as([*]const u8, @ptrCast(data.?))[0 .. @as(usize, frames) * f.nBlockAlign];
-            if (bytes) |b| levels.add(&c.meter, sample, b) else levels.addSilence(&c.meter, frames);
+            const bytes: ?[]const u8 = if (silent) null else @as([*]const u8, @ptrCast(data.?))[0 .. @as(usize, frames) * input.block_align];
+            if (bytes) |b| levels.add(&c.meter, input.sample, b) else levels.addSilence(&c.meter, frames);
             {
                 c.recorder_lock.lock();
                 defer c.recorder_lock.unlock();
@@ -606,7 +615,75 @@ fn capture(c: *Capture) error{Failed}!void {
             }
             try c.check(capture_client.ReleaseBuffer(frames), "Reading");
         }
+        if (empty) {
+            const now = record.qpc100ns();
+            const since = empty_since orelse now;
+            if (now - since >= stall_ms * hns_per_ms) return c.fail("The {s} stopped sending audio", .{c.endpoint.noun()});
+            empty_since = since;
+        } else empty_since = null;
     }
+}
+
+test "a device that keeps waking us with no audio has stopped" {
+    const hwnd = win32.CreateWindowExW(.{}, win32.L("Message"), null, .{}, 0, 0, 0, 0, win32.HWND_MESSAGE, null, null, null) orelse
+        win32.panicWin32("CreateWindowEx(message-only)", win32.GetLastError());
+    defer if (0 == win32.DestroyWindow(hwnd)) win32.panicWin32("DestroyWindow", win32.GetLastError());
+    const stop_event = win32.CreateEventW(null, 1, 0, null) orelse win32.panicWin32("CreateEvent", win32.GetLastError());
+    defer win32.closeHandle(stop_event);
+    // Always set.
+    const data_event = win32.CreateEventW(null, 1, 1, null) orelse win32.panicWin32("CreateEvent", win32.GetLastError());
+    defer win32.closeHandle(data_event);
+
+    // Gives one packet, then none.
+    const Client = struct {
+        iface: win32.IAudioCaptureClient = .{ .vtable = &vtable },
+        start_qpc: u64,
+        packets_read: u32 = 0,
+
+        const vtable: win32.IAudioCaptureClient.VTable = .{
+            .base = undefined,
+            .GetBuffer = getBuffer,
+            .ReleaseBuffer = releaseBuffer,
+            .GetNextPacketSize = getNextPacketSize,
+        };
+
+        fn of(iface: *const win32.IAudioCaptureClient) *@This() {
+            return @alignCast(@constCast(@fieldParentPtr("iface", iface)));
+        }
+        fn getNextPacketSize(iface: *const win32.IAudioCaptureClient, frames: ?*u32) callconv(.winapi) win32.HRESULT {
+            const client = of(iface);
+            if (record.qpc100ns() - client.start_qpc > 10_000 * hns_per_ms) return win32.E_FAIL;
+            frames.?.* = if (client.packets_read == 0) 480 else 0;
+            if (client.packets_read != 0) win32.Sleep(10);
+            return win32.S_OK;
+        }
+        fn getBuffer(_: *const win32.IAudioCaptureClient, _: ?*?*u8, frames: ?*u32, flags: ?*u32, position: ?*u64, qpc: ?*u64) callconv(.winapi) win32.HRESULT {
+            frames.?.* = 480;
+            flags.?.* = @bitCast(win32.AUDCLNT_BUFFERFLAGS_SILENT);
+            position.?.* = 0;
+            qpc.?.* = record.qpc100ns();
+            return win32.S_OK;
+        }
+        fn releaseBuffer(iface: *const win32.IAudioCaptureClient, _: u32) callconv(.winapi) win32.HRESULT {
+            of(iface).packets_read += 1;
+            return win32.S_OK;
+        }
+    };
+    const start_qpc = record.qpc100ns();
+    var client: Client = .{ .start_qpc = start_qpc };
+    var c: Capture = .{
+        .id = 1,
+        .endpoint = .microphone,
+        .device_id = undefined,
+        .hwnd = hwnd,
+        .stop_event = stop_event,
+        .thread = undefined,
+        .input = .{ .sample = .f32, .channels = 2, .rate = 48_000, .block_align = 8 },
+        .gpa = std.testing.allocator,
+    };
+    try std.testing.expectError(error.Failed, readPackets(&c, &client.iface, data_event, start_qpc));
+    try std.testing.expectEqualStrings("The microphone stopped sending audio", c.failure.slice());
+    try std.testing.expectEqual(1, client.packets_read);
 }
 
 const hns_per_ms = 10_000;

@@ -399,11 +399,12 @@ pub const Problem = union(enum) {
     pub fn format(p: Problem, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (p) {
             .call => |c| try w.print("{s} failed, error 0x{X:0>8}", .{ c.what, @as(u32, @bitCast(c.hr)) }),
-            .camera_call => |c| {
-                if (c.hr == win32.E_ACCESSDENIED) return w.writeAll("Windows is blocking camera access, see Settings > Privacy > Camera");
-                if (c.hr == mf_e_video_recording_device_locked) return w.writeAll("Another app is using the webcam");
-                if (c.hr == win32.MF_E_HW_MFT_FAILED_START_STREAMING) return w.writeAll("The webcam couldn't start, it may be in use by another app");
-                try w.print("{s} failed, error 0x{X:0>8}", .{ c.what, @as(u32, @bitCast(c.hr)) });
+            .camera_call => |c| switch (c.hr) {
+                win32.E_ACCESSDENIED => try w.writeAll("Windows is blocking camera access, see Settings > Privacy > Camera"),
+                win32.MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED => try w.writeAll("The webcam was disconnected"),
+                mf_e_video_recording_device_locked => try w.writeAll("Another app is using the webcam"),
+                win32.MF_E_HW_MFT_FAILED_START_STREAMING => try w.writeAll("The webcam couldn't start, it may be in use by another app"),
+                else => try w.print("{s} failed, error 0x{X:0>8}", .{ c.what, @as(u32, @bitCast(c.hr)) }),
             },
             .mmcss => |err| try w.print("Couldn't give the capture thread capture priority (MMCSS error {d})", .{err}),
             .no_encoder => try w.writeAll("No H.264 encoder found"),
@@ -433,7 +434,10 @@ pub const Problem = union(enum) {
     /// program's trouble.
     pub fn unavailable(p: Problem) bool {
         return switch (p) {
-            .camera_call => |c| c.hr == win32.E_ACCESSDENIED or c.hr == mf_e_video_recording_device_locked or c.hr == win32.MF_E_HW_MFT_FAILED_START_STREAMING,
+            .camera_call => |c| switch (c.hr) {
+                win32.E_ACCESSDENIED, mf_e_video_recording_device_locked, win32.MF_E_HW_MFT_FAILED_START_STREAMING => true,
+                else => false,
+            },
             else => false,
         };
     }
@@ -512,6 +516,8 @@ test "only a webcam's own errors say it's in use or blocked" {
         try std.testing.expectFmt(case.encoder, "{f}", .{encoder});
         try std.testing.expect(!encoder.unavailable());
     }
+    const unplugged: Problem = .{ .camera_call = .{ .what = "Reading from the webcam", .hr = win32.MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED } };
+    try std.testing.expectFmt("The webcam was disconnected", "{f}", .{unplugged});
     // Any other error from the webcam: the step and the code.
     const other: Problem = .{ .camera_call = .{ .what = "Opening the webcam", .hr = win32.E_FAIL } };
     try std.testing.expectFmt("Opening the webcam failed, error 0x80004005", "{f}", .{other});
@@ -849,23 +855,27 @@ pub const Encoder = struct {
             try check(p, status, "Encoding");
             var kind: u32 = 0;
             try check(p, event.?.GetType(&kind), "Reading the encoder's events");
-            if (kind == @backingInt(win32.METransformNeedInput)) {
-                a.need_input += 1;
-            } else if (kind == @backingInt(win32.METransformHaveOutput)) {
-                // One output per event. A stream change answers it too: the encoder sends
-                // another when the frame is ready in the new type.
-                if (try e.takeOutput(sink, p) == .none) {
-                    p.* = .{ .encoder_misbehaved = "it said it had output, then had none" };
-                    return error.Failed;
-                }
-            } else if (kind == @backingInt(win32.METransformDrainComplete)) {
-                a.draining_since = null;
-                // Input it asked for before (or while draining) isn't wanted any more: it asks
-                // again after, and input without asking is refused (MF_E_NOTACCEPTING).
-                a.need_input = 0;
-                // Drained, an async encoder waits for a new stream before it asks for input
-                // again (the Qualcomm one does; found by the encoder test).
-                try check(p, e.transform.ProcessMessage(win32.MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Restarting the encoder after draining");
+            switch (kind) {
+                @backingInt(win32.METransformNeedInput) => a.need_input += 1,
+                @backingInt(win32.METransformHaveOutput) => {
+                    // One output per event. A stream change answers it too: the encoder sends
+                    // another when the frame is ready in the new type.
+                    if (try e.takeOutput(sink, p) == .none) {
+                        p.* = .{ .encoder_misbehaved = "it said it had output, then had none" };
+                        return error.Failed;
+                    }
+                },
+                @backingInt(win32.METransformDrainComplete) => {
+                    a.draining_since = null;
+                    // Input it asked for before (or while draining) isn't wanted any more: it
+                    // asks again after, and input without asking is refused
+                    // (MF_E_NOTACCEPTING).
+                    a.need_input = 0;
+                    // Drained, an async encoder waits for a new stream before it asks for input
+                    // again (the Qualcomm one does; found by the encoder test).
+                    try check(p, e.transform.ProcessMessage(win32.MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Restarting the encoder after draining");
+                },
+                else => {},
             }
         }
     }
@@ -913,19 +923,21 @@ pub const Encoder = struct {
         var status: u32 = 0;
         const hr = e.transform.ProcessOutput(0, 1, &out, &status);
         if (out[0].pEvents) |ev| _ = ev.IUnknown.Release();
-        if (hr == win32.MF_E_TRANSFORM_NEED_MORE_INPUT) return .none;
-        if (hr == win32.MF_E_TRANSFORM_STREAM_CHANGE) {
-            // The encoder changed its output type (some do once, at the start): take the
-            // new one as it is. A sync encoder is asked again (by the caller's loop); an async
-            // one sends another METransformHaveOutput.
-            var t: ?*win32.IMFMediaType = null;
-            try check(p, e.transform.GetOutputAvailableType(0, 0, &t), "Renegotiating the encoder's output");
-            defer _ = t.?.IUnknown.Release();
-            try check(p, e.transform.SetOutputType(0, t, 0), "Renegotiating the encoder's output");
-            try e.readOutputInfo(p);
-            return .changed;
+        switch (hr) {
+            win32.MF_E_TRANSFORM_NEED_MORE_INPUT => return .none,
+            win32.MF_E_TRANSFORM_STREAM_CHANGE => {
+                // The encoder changed its output type (some do once, at the start): take the
+                // new one as it is. A sync encoder is asked again (by the caller's loop); an
+                // async one sends another METransformHaveOutput.
+                var t: ?*win32.IMFMediaType = null;
+                try check(p, e.transform.GetOutputAvailableType(0, 0, &t), "Renegotiating the encoder's output");
+                defer _ = t.?.IUnknown.Release();
+                try check(p, e.transform.SetOutputType(0, t, 0), "Renegotiating the encoder's output");
+                try e.readOutputInfo(p);
+                return .changed;
+            },
+            else => try check(p, hr, "Taking an encoded frame"),
         }
-        try check(p, hr, "Taking an encoded frame");
         const sample = out[0].pSample orelse {
             p.* = .{ .encoder_misbehaved = "it gave no sample for its output" };
             return error.Failed;

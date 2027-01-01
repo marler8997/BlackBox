@@ -941,10 +941,10 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
         },
         win32.WM_KEYDOWN => {
             // We keep the keyboard while a menu is open, it never activates.
-            if (wparam == @intFromEnum(win32.VK_ESCAPE)) {
-                if (bb.closeMenu()) syncWindow(w);
-            } else if (wparam == @intFromEnum(win32.VK_SPACE) or wparam == @intFromEnum(win32.VK_RETURN)) {
-                if (bb.onKeyActivate()) syncWindow(w);
+            switch (wparam) {
+                @intFromEnum(win32.VK_ESCAPE) => if (bb.closeMenu()) syncWindow(w),
+                @intFromEnum(win32.VK_SPACE), @intFromEnum(win32.VK_RETURN) => if (bb.onKeyActivate()) syncWindow(w),
+                else => {},
             }
             return 0;
         },
@@ -2410,6 +2410,7 @@ test {
     _ = @import("mp4.zig");
     _ = @import("novideo.zig");
     _ = video;
+    _ = wasapi;
     _ = webcam;
 }
 

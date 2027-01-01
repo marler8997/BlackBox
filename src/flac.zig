@@ -437,9 +437,16 @@ fn writeSubframe(w: *BitWriter, x: []const i32, bits: u8, p: Plan) void {
 /// A frame or sample number, in FLAC's UTF-8-like variable length coding: up to 7 bytes and
 /// 36 bits, though frame numbers (all this encoder writes) stop at 6 bytes and 31 bits.
 fn writeCodedNumber(w: *BitWriter, v: u64) void {
-    if (v < 0x80) return w.bits(v, 8);
-    const n: u3 = if (v < 0x800) 2 else if (v < 0x10000) 3 else if (v < 0x200000) 4 else if (v < 0x4000000) 5 else if (v < 0x80000000) 6 else 7;
-    if (v >= 1 << 36) std.debug.panic("{d} is past the 36 bits FLAC's coded numbers hold", .{v});
+    const n: u3 = switch (v) {
+        0...0x7F => return w.bits(v, 8),
+        0x80...0x7FF => 2,
+        0x800...0xFFFF => 3,
+        0x1_0000...0x1F_FFFF => 4,
+        0x20_0000...0x3FF_FFFF => 5,
+        0x400_0000...0x7FFF_FFFF => 6,
+        0x8000_0000...0xF_FFFF_FFFF => 7,
+        else => std.debug.panic("{d} is past the 36 bits FLAC's coded numbers hold", .{v}),
+    };
     // First byte: n ones, a zero, then the top bits.
     const lead: u64 = (@as(u64, 0xFF) << (8 - @as(u6, n))) & 0xFF;
     const shift: u6 = 6 * (@as(u6, n) - 1);
