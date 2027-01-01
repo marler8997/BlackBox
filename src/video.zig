@@ -121,8 +121,6 @@ pub fn makeNoVideo(gpa: std.mem.Allocator, format: VideoFormat, p: *Problem) err
     try e.start(format, p);
     const buffer = try nv12Buffer(format, p);
     defer _ = buffer.IUnknown.Release();
-    const timer: WaitableMsTimer = .init();
-    defer timer.deinit();
     {
         var data: ?*u8 = null;
         try check(p, buffer.Lock(&data, null, null), "Drawing the NO VIDEO picture");
@@ -158,16 +156,10 @@ pub fn makeNoVideo(gpa: std.mem.Allocator, format: VideoFormat, p: *Problem) err
         defer _ = sample.?.IUnknown.Release();
         try check(p, sample.?.AddBuffer(buffer), "Creating a frame");
         const time: i64 = @intCast(i * timing.interval);
-        // An async encoder takes a frame once it asks for one. Tried every millisecond: on a
-        // high-resolution timer, as Sleep(1) is a scheduler tick (16 ms, longer than a frame
-        // takes). Not forever: an encoder that never asks fails the webcam, not hangs it.
-        const deadline = record.qpc100ns() + novideo_wait_ms * 10_000;
-        while (!try e.encode(.{ .sample = sample.?, .time = time }, &sink, p)) {
-            if (record.qpc100ns() >= deadline) {
-                p.* = .{ .encoder_misbehaved = "it took no frame to make its NO VIDEO picture" };
-                return error.Failed;
-            }
-            timer.sleep(1);
+        // An encoder that never asks for the frame fails the webcam, not hangs it.
+        if (!try e.encode(.{ .sample = sample.?, .time = time }, novideo_wait_ms * 10_000, &sink, p)) {
+            p.* = .{ .encoder_misbehaved = "it took no frame to make its NO VIDEO picture" };
+            return error.Failed;
         }
     }
     try e.drain(&sink, p);
@@ -599,6 +591,8 @@ pub const Encoder = struct {
 
     const Async = struct {
         events: *win32.IMFMediaEventGenerator,
+        /// For encode's wait.
+        timer: WaitableMsTimer,
         /// Inputs it asked for and hasn't had.
         need_input: u32 = 0,
         /// Draining since (QPC, 100ns units), until METransformDrainComplete.
@@ -664,11 +658,14 @@ pub const Encoder = struct {
             try check(p, attrs.?.SetUINT32(&win32.MF_TRANSFORM_ASYNC_UNLOCK, 1), "Unlocking the encoder");
             var events: *win32.IMFMediaEventGenerator = undefined;
             try check(p, e.transform.IUnknown.QueryInterface(win32.IID_IMFMediaEventGenerator, @ptrCast(&events)), "Getting the encoder's events");
-            e.mode = .{ .async = .{ .events = events } };
+            e.mode = .{ .async = .{ .events = events, .timer = .init() } };
         }
         errdefer switch (e.mode) {
             .sync => {},
-            .async => |a| _ = a.events.IUnknown.Release(),
+            .async => |a| {
+                a.timer.deinit();
+                _ = a.events.IUnknown.Release();
+            },
         };
         var d3d11_aware: u32 = 0;
         _ = attrs.?.GetUINT32(&win32.MF_SA_D3D11_AWARE, &d3d11_aware);
@@ -799,7 +796,10 @@ pub const Encoder = struct {
         e.releaseOwnOutput();
         switch (e.mode) {
             .sync => {},
-            .async => |a| _ = a.events.IUnknown.Release(),
+            .async => |a| {
+                a.timer.deinit();
+                _ = a.events.IUnknown.Release();
+            },
         }
         _ = e.transform.IUnknown.Release();
         // Async encoders hold a reference to themselves until shut down: their activate does
@@ -810,21 +810,28 @@ pub const Encoder = struct {
     }
 
     /// Encodes a frame, calling `sink.encoded(Encoded)` for each frame that comes out (now or
-    /// for earlier frames). Returns false if an async encoder wasn't ready for it: the frame is
-    /// dropped, the caller counts it.
-    pub fn encode(e: *Encoder, frame: Frame, sink: anytype, p: *Problem) error{Failed}!bool {
+    /// for earlier frames). An async encoder takes a frame once it asks for one, usually a
+    /// couple of milliseconds after the last: it's waited for at most `wait` (100ns units).
+    /// Returns false if it didn't ask by then, or is draining: the frame is dropped, the caller
+    /// counts it.
+    pub fn encode(e: *Encoder, frame: Frame, wait: u64, sink: anytype, p: *Problem) error{Failed}!bool {
         switch (e.mode) {
             .sync => {},
             .async => |*a| {
-                try e.pumpEvents(sink, p);
-                if (a.draining_since) |since| {
-                    if (record.qpc100ns() - since >= drain_stuck_ms * 10_000) {
-                        p.* = .{ .drain_stuck = drain_stuck_ms };
-                        return error.Failed;
+                const wait_start = record.qpc100ns();
+                while (true) {
+                    try e.pumpEvents(sink, p);
+                    if (a.draining_since) |since| {
+                        if (record.qpc100ns() - since >= drain_stuck_ms * 10_000) {
+                            p.* = .{ .drain_stuck = drain_stuck_ms };
+                            return error.Failed;
+                        }
+                        return false;
                     }
-                    return false;
+                    if (a.need_input > 0) break;
+                    if (record.qpc100ns() - wait_start >= wait) return false;
+                    a.timer.sleep(1);
                 }
-                if (a.need_input == 0) return false;
                 a.need_input -= 1;
             },
         }
@@ -1200,7 +1207,7 @@ fn testEncodeFrames(e: *Encoder, sink: *TestEncoderSink, f: VideoFormat, first: 
         const sample = try testNv12Frame(f, n, time);
         defer _ = sample.IUnknown.Release();
         if (keyframe_at == n) try e.forceKeyframe(p);
-        if (try e.encode(.{ .sample = sample, .time = time }, sink, p)) {
+        if (try e.encode(.{ .sample = sample, .time = time }, 0, sink, p)) {
             taken += 1;
             sink.taken[sink.taken_count] = time;
             sink.taken_count += 1;
@@ -1258,6 +1265,21 @@ test "the encoders give back every frame they take, at its time, make keyframes 
         try e.drain(&sink, &p);
         try std.testing.expect(!e.isDraining());
         try std.testing.expect(more >= 3);
+        try testEncodedAll(&sink);
+        // Frames that come at once are all taken, if it's waited for.
+        var burst: [5]*win32.IMFSample = undefined;
+        for (&burst, 40..) |*sample, n| sample.* = try testNv12Frame(f, n, 0);
+        defer for (burst) |sample| {
+            _ = sample.IUnknown.Release();
+        };
+        for (burst, 40..) |sample, n| {
+            const time: i64 = @intCast(1_000_000 + n * 333_333);
+            try std.testing.expect(try e.encode(.{ .sample = sample, .time = time }, novideo_wait_ms * 10_000, &sink, &p));
+            sink.taken[sink.taken_count] = time;
+            sink.taken_count += 1;
+        }
+        try e.drain(&sink, &p);
+        try std.testing.expect(!e.isDraining());
         try testEncodedAll(&sink);
     }
 }
@@ -1327,7 +1349,7 @@ test "a webcam's MP4 with B-frames plays back: every frame decodes, shown when i
         const time: i64 = @intCast(1_000_000 + n * 333_333);
         const sample = try testNv12Frame(f, n, time);
         defer _ = sample.IUnknown.Release();
-        if (try e.encode(.{ .sample = sample, .time = time }, &sink, &p)) {
+        if (try e.encode(.{ .sample = sample, .time = time }, 0, &sink, &p)) {
             taken[taken_count] = time;
             taken_count += 1;
         }
@@ -1434,7 +1456,7 @@ test "a webcam's file shows NO VIDEO, its encoder's, before its first frame, in 
             const sample = try testNv12Frame(f, n, time);
             defer _ = sample.IUnknown.Release();
             // An async encoder may be busy: the frame's dropped, as a webcam's is.
-            _ = try e.encode(.{ .sample = sample, .time = time }, &sink, &p);
+            _ = try e.encode(.{ .sample = sample, .time = time }, 0, &sink, &p);
             win32.Sleep(5);
         }
         try e.drain(&sink, &p);

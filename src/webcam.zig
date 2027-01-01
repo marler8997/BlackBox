@@ -465,7 +465,9 @@ fn captureFrames(c: *Capture, live: bb.SourceStatus.VideoLive, camera: *Camera, 
         };
         // A recorder's first, or one by time (see video.KeyframeClock).
         if (sink.keyframes.due(frame.time) or keyframe) try encoder.forceKeyframe(p);
-        if (try encoder.encode(frame, &sink, p)) {
+        // Cameras may give two frames almost at once: the encoder gets a frame's time to ask for
+        // the second. One that needs longer can't keep up, and would fall ever further behind.
+        if (try encoder.encode(frame, @intCast(encoder.frame_duration), &sink, p)) {
             if (sink.waiting_since == null) sink.waiting_since = last_frame_qpc;
         } else {
             // Not taken (the encoder was busy): a dropped frame, counted in the journal.
