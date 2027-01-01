@@ -87,7 +87,7 @@ fn recover(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !u8 {
     var failures: std.ArrayList(record.Recording.Failure) = .empty;
     defer failures.deinit(gpa);
     const recovery = record.recover(dir_wide, &failures, gpa);
-    for (failures.items) |f| try print(io, .stderr(), "{f}\n", .{f.problem});
+    for (failures.items) |f| try print(io, .stderr(), "{f}\n", .{f});
     switch (recovery) {
         .finished => try print(io, .stdout(), "{s}: finished\n", .{dir}),
         .not_found => {

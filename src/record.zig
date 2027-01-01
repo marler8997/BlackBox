@@ -313,6 +313,23 @@ pub const Problem = union(enum) {
     }
 };
 
+/// A repeat of `a`, which shares its slot in Recording.failures.
+fn sameKind(a: Problem, b: Problem) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .thread_setup => |t| std.mem.eql(u8, t.function, b.thread_setup.function),
+        .track_file => |f| f.action == b.track_file.action,
+        .delete_file => |d| switch (d.file) {
+            .journal => b.delete_file.file == .journal,
+            else => std.meta.eql(d.file, b.delete_file.file),
+        },
+        else => true,
+    };
+}
+
+/// At least as many as sameKind tells apart, for a track or for the recording.
+const problem_kinds = std.enums.values(std.meta.Tag(Problem)).len + std.enums.values(std.meta.Tag(Problem.DoneFile)).len + std.enums.values(FileProblem.Action).len;
+
 /// A track's file couldn't be made, written, finished or recovered. Small and plain: it's
 /// kept with the track in checkpoint.bin.
 pub const FileProblem = struct {
@@ -494,6 +511,8 @@ pub const Recording = struct {
     write_failed: bool = false,
 
     failures_lock: Lock = .{},
+    /// One for each kind of problem the recording and each track has had. Room for all of them is
+    /// reserved when the track is added (reserveFailures): reporting one never allocates.
     failures: std.ArrayList(Failure) = .empty,
 
     /// A failure (fail) or a problem (warn), see failure.
@@ -503,10 +522,17 @@ pub const Recording = struct {
         problem: Problem,
         /// The track, or (id 0) the recording, stopped. Otherwise it's carrying on.
         stops: bool,
-        /// When it was reported.
-        qpc: u64 = 0,
+        /// How often it happened: `problem` is the last.
+        count: u64 = 0,
+        /// Not in events.log yet. Times are from the recording's start.
+        unlogged: resample.Faults = .{},
         /// The user has seen it. The window's thread's.
         shown: bool = false,
+
+        pub fn format(f: Failure, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            try w.print("{f}", .{f.problem});
+            if (f.count > 1) try w.print(" ({d} times)", .{f.count});
+        }
     };
 
     /// A track added to the recording: its file, and what it was recorded from.
@@ -557,6 +583,7 @@ pub const Recording = struct {
             .lock_file = undefined,
         };
         win32.GetLocalTime(&r.started);
+        r.reserveFailures();
         const failed = r.start(hwnd, rec_dir) orelse return .{ .ok = r };
         win32.closeHandle(r.stop_event);
         win32.closeHandle(r.compressor_event);
@@ -583,7 +610,7 @@ pub const Recording = struct {
         };
         defer r.allocator().free(r.dir);
         const remove_err: ?win32.WIN32_ERROR = if (0 == win32.RemoveDirectoryW(r.dir)) win32.GetLastError() else null;
-        for (r.failures.items) |f| message = .init("{s}. {f}", .{ message.slice(), f.problem });
+        for (r.failures.items) |f| message = .init("{s}. {f}", .{ message.slice(), f });
         if (remove_err) |e| message = .init("{s}. Removing its folder failed, error {d}", .{ message.slice(), @backingInt(e) });
         return message;
     }
@@ -623,6 +650,7 @@ pub const Recording = struct {
     /// already added to this recording (each is recorded once), or its ring couldn't be had.
     pub fn addTrack(r: *Recording, id: u32, info: TrackInfo) ?*AudioPoolSource {
         for (r.added.items) |a| if (a.id == id and !a.closed) return null;
+        r.reserveFailures();
         const gpa = r.allocator();
         const format: Added.Format = switch (info.media) {
             .audio => |a| .{ .audio = a.input },
@@ -722,7 +750,7 @@ pub const Recording = struct {
             if (!first) try w.writeAll("\r\n");
             first = false;
             for (r.added.items) |a| if (a.id == f.id) try w.print("{s}: ", .{a.file_name});
-            try w.print("{f}", .{f.problem});
+            try w.print("{f}", .{f});
         }
     }
 
@@ -749,13 +777,30 @@ pub const Recording = struct {
         r.report(.{ .id = 0, .problem = problem, .stops = false });
     }
 
+    /// Room for another track's, or the recording's.
+    fn reserveFailures(r: *Recording) void {
+        r.failures_lock.lock();
+        defer r.failures_lock.unlock();
+        r.failures.ensureTotalCapacityPrecise(r.allocator(), r.failures.capacity + problem_kinds) catch @panic("out of memory");
+    }
+
     fn report(r: *Recording, f: Failure) void {
         r.failures_lock.lock();
         defer r.failures_lock.unlock();
-        const reported = r.failures.addOne(r.allocator()) catch @panic("out of memory");
-        reported.* = f;
-        reported.qpc = qpc100ns();
-        if (r.hwnd) |hwnd| r.postFailure(hwnd, r.failures.items.len - 1);
+        const index = for (r.failures.items, 0..) |*old, i| {
+            if (old.id == f.id and sameKind(old.problem, f.problem)) break i;
+        } else blk: {
+            // Its tracks come from the journal, not addTrack.
+            if (r.recovering) r.failures.ensureUnusedCapacity(r.allocator(), 1) catch @panic("out of memory");
+            r.failures.appendAssumeCapacity(f);
+            break :blk r.failures.items.len - 1;
+        };
+        const reported = &r.failures.items[index];
+        reported.problem = f.problem;
+        reported.count += 1;
+        reported.unlogged.add(qpc100ns() -| r.start_qpc, 1);
+        reported.shown = false;
+        if (r.hwnd) |hwnd| r.postFailure(hwnd, index);
     }
 
     fn postFailure(r: *Recording, hwnd: win32.HWND, index: usize) void {
@@ -1562,8 +1607,6 @@ const Compressor = struct {
     events_file: ?win32.HANDLE = null,
     /// Written since its last flush to the disk.
     events_unflushed: bool = false,
-    /// How many of Recording.failures are in events.log.
-    failures_logged: usize = 0,
 
     fn allocator(c: *Compressor) std.mem.Allocator {
         return c.recording.allocator();
@@ -1773,19 +1816,25 @@ fn logMissing(c: *Compressor, file_name: []const u8, what: []const u8, from: u64
 /// Logs the failures reported since the last time.
 fn logFailures(c: *Compressor) void {
     const r = c.recording;
-    while (true) : (c.failures_logged += 1) {
-        const f = blk: {
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var f = blk: {
             r.failures_lock.lock();
             defer r.failures_lock.unlock();
-            if (c.failures_logged == r.failures.items.len) return;
-            break :blk r.failures.items[c.failures_logged];
+            if (i == r.failures.items.len) return;
+            const reported = &r.failures.items[i];
+            defer reported.unlogged = .{};
+            break :blk reported.*;
         };
-        const qpc = if (r.recovering) c.last_write_qpc else f.qpc;
-        if (f.id == 0) {
-            logEvent(c, qpc, null, "{f}", .{f.problem});
-        } else if (fileName(c, f.id)) |name| {
-            logEvent(c, qpc, name, "{f}", .{f.problem});
-        } else logEvent(c, qpc, null, "Track {d}: {f}", .{ f.id, f.problem });
+        if (f.unlogged.count == 0) continue;
+        if (r.recovering) {
+            f.unlogged.first = c.last_write_qpc -| r.start_qpc;
+            f.unlogged.last = f.unlogged.first;
+        }
+        const name = if (f.id == 0) null else fileName(c, f.id);
+        if (f.id == 0 or name != null) {
+            logFault(c, name, f.unlogged, "{f}", .{f.problem});
+        } else logFault(c, null, f.unlogged, "Track {d}: {f}", .{ f.id, f.problem });
     }
 }
 
@@ -1840,7 +1889,7 @@ fn logDroppedFrames(c: *Compressor, t: *VideoOut) void {
     t.drops = .{};
 }
 
-fn logFault(c: *Compressor, file_name: []const u8, faults: resample.Faults, comptime fmt: []const u8, args: anytype) void {
+fn logFault(c: *Compressor, file_name: ?[]const u8, faults: resample.Faults, comptime fmt: []const u8, args: anytype) void {
     const first = c.recording.start_qpc + faults.first;
     const seconds = @as(f64, @floatFromInt(faults.last -| faults.first)) / 10_000_000;
     if (faults.count == 0) return;
@@ -4337,6 +4386,8 @@ fn testRecording(dir: [:0]const u16, recovering: bool) *Recording {
         .recovering = recovering,
     };
     r.dir = r.allocator().dupeSentinel(u16, dir, 0) catch @panic("out of memory");
+    // The tests' tracks aren't added with addTrack.
+    for (0..16) |_| r.reserveFailures();
     return r;
 }
 
@@ -4347,6 +4398,7 @@ fn expectOnlySimFailures(failures: []const Recording.Failure) !void {
     var seen: [8]bool = @splat(false);
     for (failures) |f| {
         try std.testing.expect(f.stops);
+        try std.testing.expectEqual(1, f.count);
         if (f.problem != .video_mux) return error.TestUnexpectedResult;
         const err = f.problem.video_mux.err;
         try std.testing.expect(err == .bad_sps or err == .out_of_order or err == .no_keyframe);
@@ -4705,6 +4757,55 @@ test "without events.log the recording carries on, and says so once" {
     try std.testing.expectEqual(1, r.failures.items.len);
     try std.testing.expectEqual(Problem{ .events_log = @backingInt(win32.ERROR_ACCESS_DENIED) }, r.failures.items[0].problem);
     try std.testing.expect(!r.failures.items[0].stops);
+    try freeTestRecording(r);
+}
+
+test "a failure that repeats is counted, and reporting one never allocates" {
+    global_gpa = std.testing.allocator;
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+    const r = testRecording(root, false);
+    r.failures.clearAndFree(r.allocator());
+    r.reserveFailures();
+    r.reserveFailures();
+    const reserved = r.failures.capacity;
+    var c: Compressor = .{ .recording = r, .chunk = &.{}, .kernel = undefined };
+    openEvents(&c);
+
+    for (1..1001) |i| r.warn(.{ .delete_file = .{ .file = .{ .journal = @intCast(i) }, .err = 5 } });
+    try std.testing.expectEqual(1, r.failures.items.len);
+    // Every kind there is, for the recording and a track.
+    for ([_]u32{ 0, 1 }) |id| {
+        for ([_]Problem{
+            .{ .thread_setup = .{ .function = "SetThreadStackGuarantee", .err = 5 } },
+            .{ .thread_setup = .{ .function = "SetThreadPriority", .err = 5 } },
+            .{ .ring_alloc = 5 },
+            .disk_too_slow,
+            .disk_full,
+            .{ .journal_write = 5 },
+            .{ .journal_flush = 5 },
+            .{ .next_journal = 5 },
+            .{ .checkpoint_save = 5 },
+            .{ .events_log = 5 },
+            .kept_journal,
+            .{ .video_mux = .{ .err = .bad_sps, .frame = null } },
+            .{ .corrupt = .{ .checkpoint_open = 5 } },
+        }) |problem| r.fail(id, problem);
+        for (std.enums.values(FileProblem.Action)) |action| r.fail(id, .{ .track_file = .{ .action = action, .err = 5 } });
+        for ([_]Problem.DoneFile{ .checkpoint, .checkpoint_tmp, .{ .journal = 7 }, .journal_list, .{ .video = 1 } }) |file|
+            r.fail(id, .{ .delete_file = .{ .file = file, .err = 5 } });
+    }
+    try std.testing.expect(r.failures.items.len <= 2 * problem_kinds);
+    try std.testing.expectEqual(reserved, r.failures.capacity);
+    try std.testing.expectFmt("Deleting journal file 7 failed, error 5 (1001 times)", "{f}", .{r.failure(0)});
+
+    logFailures(&c);
+    closeEvents(&c);
+    const log = readTestEvents(std.testing.allocator, root);
+    defer std.testing.allocator.free(log);
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    try std.testing.expect(std.mem.indexOf(u8, lines.next().?, "Deleting journal file 7 failed, error 5 (1001 times") != null);
     try freeTestRecording(r);
 }
 
