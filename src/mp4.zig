@@ -407,8 +407,8 @@ const BoxReader = struct {
 /// offset)`) is what the muxer (a Muxer) wrote, an init segment then fragments numbered up to
 /// its next one's, and gives the muxer its seek index back. Fails with BadFragment if it
 /// isn't, or the read's error.
-pub fn scan(m: anytype, gpa: std.mem.Allocator, source: anytype, len: u64) (error{BadFragment} || @TypeOf(source).Error)!void {
-    std.debug.assert(m.seek_points.items.len == 0);
+pub fn scan(m: anytype, source: anytype, len: u64) (error{BadFragment} || @TypeOf(source).Error)!void {
+    std.debug.assert(m.seek_points.len == 0);
     const started = switch (m.state) {
         .waiting => return if (len != 0) error.BadFragment,
         .started => |s| s,
@@ -429,7 +429,7 @@ pub fn scan(m: anytype, gpa: std.mem.Allocator, source: anytype, len: u64) (erro
         try source.read(body, at + 8);
         const info = try parseMoof(body);
         if (info.sequence != sequence) return error.BadFragment;
-        if (info.keyframe) m.addSeekPoint(gpa, .{ .time = info.time, .offset = at });
+        if (info.keyframe) m.seek_points.add(.{ .time = info.time, .offset = at });
         at += size;
         // Its mdat.
         if (len - at < 8) return error.BadFragment;
@@ -447,6 +447,34 @@ pub const SeekPoint = struct {
     time: u64,
     /// Its moof's offset in the file.
     offset: u64,
+};
+
+/// The seek index's entries, in a buffer that never grows: when it's full, every other one goes,
+/// and half as many are kept from then on. Players take that: they start at the listed keyframe
+/// before where they're going.
+pub const SeekPoints = struct {
+    /// An even length.
+    buf: []SeekPoint,
+    len: usize = 0,
+    added: u64 = 0,
+    /// One in this many of those added is kept.
+    every: u64 = 1,
+
+    pub fn add(s: *SeekPoints, point: SeekPoint) void {
+        defer s.added += 1;
+        if (s.added % s.every != 0) return;
+        if (s.len == s.buf.len) {
+            s.len = @divExact(s.buf.len, 2);
+            s.every *= 2;
+            for (s.buf[0..s.len], 0..) |*p, i| p.* = s.buf[i * 2];
+        }
+        s.buf[s.len] = point;
+        s.len += 1;
+    }
+
+    pub fn slice(s: *const SeekPoints) []const SeekPoint {
+        return s.buf[0..s.len];
+    }
 };
 
 /// The seek index (mfra: a tfra listing the keyframe fragments, then mfro), appended when the
@@ -570,8 +598,8 @@ pub fn Muxer(comptime FrameTag: type) type {
         pending: ?Pending = null,
         data: std.ArrayList(u8) = .empty,
         samples: [fragment_max_frames]Sample = undefined,
-        /// Fragments that start with a keyframe, for the seek index.
-        seek_points: std.ArrayList(SeekPoint) = .empty,
+        /// Fragments that start with a keyframe, for the seek index. Its buffer is the owner's.
+        seek_points: SeekPoints,
         header_buf: [moof_max_len + 8]u8 = undefined,
 
         const Self = @This();
@@ -604,7 +632,6 @@ pub fn Muxer(comptime FrameTag: type) type {
 
         pub fn deinit(m: *Self, gpa: std.mem.Allocator) void {
             m.data.deinit(gpa);
-            m.seek_points.deinit(gpa);
         }
 
         /// The file's length so far.
@@ -656,13 +683,13 @@ pub fn Muxer(comptime FrameTag: type) type {
                     // Longer than a duration holds (about 7 minutes): the fragment ends with
                     // the last frame at its nominal duration, and the next starts at this
                     // frame's time.
-                    try m.flush(gpa, w);
+                    try m.flush(w);
                 } else {
                     m.samples[p.frames - 1].duration = @intCast(gap);
                     // A fragment starts at each keyframe, so each can be decoded (and seeked
                     // to) alone; and before it outgrows a moof or an mdat.
                     if (keyframe or p.frames == fragment_max_frames or m.data.items.len + annex_b.len * 2 > max_fragment_data)
-                        try m.flush(gpa, w);
+                        try m.flush(w);
                 }
             }
             const start = m.state;
@@ -689,14 +716,13 @@ pub fn Muxer(comptime FrameTag: type) type {
                         .last_decode = 0,
                         .decode_shift = @as(i64, @intCast(time)) - decode_time,
                     } };
-                    // From the recording's start to the first frame (a webcam added partway,
-                    // or slow to start): "NO VIDEO", so the file starts with the recording, as
-                    // the audio files do.
-                    if (time > 0) try m.writeGap(gpa, w, 0, time);
                     break :blk n;
                 },
             };
             m.data.items.len += frame_len;
+            // From the recording's start to the first frame (a webcam added partway, or slow to
+            // start): "NO VIDEO", so the file starts with the recording, as the audio files do.
+            if (start == .waiting and time > 0) try m.writeGap(gpa, w, 0, time);
             const p = if (m.pending) |*p| p else blk: {
                 m.pending = .{ .time = decode, .frames = 0, .start = start, .tag = tag };
                 break :blk &m.pending.?;
@@ -717,11 +743,11 @@ pub fn Muxer(comptime FrameTag: type) type {
         /// file carrying on after the time it was gone. That stream's decode times are its
         /// encoder's own, so they're shifted afresh (see Started.rebase); the gap is a stretch
         /// with no frames.
-        pub fn pause(m: *Self, gpa: std.mem.Allocator, w: *std.Io.Writer) error{WriteFailed}!void {
+        pub fn pause(m: *Self, w: *std.Io.Writer) error{WriteFailed}!void {
             switch (m.state) {
                 .waiting => {},
                 .started => |*s| {
-                    if (m.pending != null) try m.flush(gpa, w);
+                    if (m.pending != null) try m.flush(w);
                     s.rebase = true;
                     // From the end of the last frame shown.
                     s.gap = s.last_time + m.nominal_duration;
@@ -740,9 +766,9 @@ pub fn Muxer(comptime FrameTag: type) type {
             const s = &m.state.started;
             const run = try NoVideoRun.parse(m.novideo);
             // Its frames length-prefixed, one after another: no more than twice as big (see
-            // toLengthPrefixed). A few KB, once a gap.
-            const data = gpa.alloc(u8, m.novideo.len * 2) catch @panic("out of memory");
-            defer gpa.free(data);
+            // toLengthPrefixed). In `data`'s spare room, after the next frame if it's there.
+            m.data.ensureUnusedCapacity(gpa, m.novideo.len * 2) catch @panic("out of memory");
+            const data = m.data.unusedCapacitySlice();
             var frames: [fragment_max_frames]struct { frame: NoVideoFrame, end: usize } = undefined;
             var data_len: usize = 0;
             {
@@ -777,7 +803,7 @@ pub fn Muxer(comptime FrameTag: type) type {
                 std.debug.assert(n > 0);
                 const last_decode = base + frames[n - 1].frame.decode;
                 m.samples[n - 1].duration = @intCast(@min(base + cycle, to) - last_decode);
-                m.addSeekPoint(gpa, .{ .time = base, .offset = s.len });
+                m.seek_points.add(.{ .time = base, .offset = s.len });
                 const header = fragmentHeader(&m.header_buf, s.sequence, base, m.samples[0..n]);
                 try w.writeAll(header);
                 try w.writeAll(data[0..frames[n - 1].end]);
@@ -798,7 +824,7 @@ pub fn Muxer(comptime FrameTag: type) type {
         /// Recovering: the muxer as a checkpoint saved it. The seek index is rebuilt from the
         /// file (scan), and the pending fragment's frames are added again.
         pub fn restore(m: *Self, state: State) void {
-            std.debug.assert(m.pending == null and m.seek_points.items.len == 0);
+            std.debug.assert(m.pending == null and m.seek_points.len == 0);
             m.state = state;
         }
 
@@ -813,10 +839,6 @@ pub fn Muxer(comptime FrameTag: type) type {
             m.data.clearRetainingCapacity();
         }
 
-        pub fn addSeekPoint(m: *Self, gpa: std.mem.Allocator, point: SeekPoint) void {
-            m.seek_points.append(gpa, point) catch @panic("out of memory");
-        }
-
         /// The file's end: the pending frames as a fragment (the last at its nominal
         /// duration), "NO VIDEO" up to `end` if it's paused (its webcam is gone: the file
         /// lasts as long as the recording, as the audio files do), then the seek index. After
@@ -824,13 +846,13 @@ pub fn Muxer(comptime FrameTag: type) type {
         /// was no keyframe.
         pub fn finish(m: *Self, gpa: std.mem.Allocator, w: *std.Io.Writer, end: ?u64) (Error || error{WriteFailed})!void {
             if (m.state == .waiting) return;
-            if (m.pending != null) try m.flush(gpa, w);
+            if (m.pending != null) try m.flush(w);
             const s = &m.state.started;
             if (s.gap) |from| if (end) |e| if (from < e) {
                 try m.writeGap(gpa, w, from, e);
                 s.gap = null;
             };
-            s.len += try writeIndex(w, m.seek_points.items);
+            s.len += try writeIndex(w, m.seek_points.slice());
         }
 
         /// The finished file's durations (to the end of its last frame) and `tags`.
@@ -854,12 +876,12 @@ pub fn Muxer(comptime FrameTag: type) type {
         }
 
         /// Writes the pending frames as a fragment.
-        fn flush(m: *Self, gpa: std.mem.Allocator, w: *std.Io.Writer) error{WriteFailed}!void {
+        fn flush(m: *Self, w: *std.Io.Writer) error{WriteFailed}!void {
             const p = m.pending.?;
             const s = &m.state.started;
             const samples = m.samples[0..p.frames];
             // A seek point is when its keyframe is shown.
-            if (samples[0].keyframe) m.addSeekPoint(gpa, .{ .time = @intCast(@as(i65, p.time) + samples[0].offset), .offset = s.len });
+            if (samples[0].keyframe) m.seek_points.add(.{ .time = @intCast(@as(i65, p.time) + samples[0].offset), .offset = s.len });
             const header = fragmentHeader(&m.header_buf, s.sequence, p.time, samples);
             try w.writeAll(header);
             try w.writeAll(m.data.items);
@@ -1413,7 +1435,8 @@ test "fragments start at keyframes and join exactly" {
     const gpa = std.testing.allocator;
     var file: std.Io.Writer.Allocating = .init(gpa);
     defer file.deinit();
-    var m: TestMuxer = .{ .width = 1920, .height = 1080, .nominal_duration = 333_333 };
+    var m_points: [64]SeekPoint = undefined;
+    var m: TestMuxer = .{ .width = 1920, .height = 1080, .nominal_duration = 333_333, .seek_points = .{ .buf = &m_points } };
     defer m.deinit(gpa);
     try testMux(gpa, &file.writer, &m, 0, test_frames);
     try m.finish(gpa, &file.writer, null);
@@ -1485,11 +1508,42 @@ const TestSource = struct {
     }
 };
 
+test SeekPoints {
+    var buf: [8]SeekPoint = undefined;
+    var s: SeekPoints = .{ .buf = &buf };
+    for (0..1000) |i| {
+        s.add(.{ .time = i, .offset = i * 10 });
+        // Evenly spaced from the first, and never fewer than half of what fits.
+        for (s.slice(), 0..) |p, k| try std.testing.expectEqual(SeekPoint{ .time = k * s.every, .offset = k * s.every * 10 }, p);
+        try std.testing.expect(s.len == i + 1 or s.len > buf.len / 2);
+        try std.testing.expect(i - s.slice()[s.len - 1].time < s.every);
+    }
+}
+
+test "a long video allocates nothing once its buffers have grown" {
+    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    const gpa = counting.allocator();
+    var file: std.Io.Writer.Discarding = .init(&.{});
+    var points: [64]SeekPoint = undefined;
+    var m: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .novideo = &test_novideo, .seek_points = .{ .buf = &points } };
+    defer m.deinit(gpa);
+    try testMux(gpa, &file.writer, &m, 0, 100);
+    counting.fail_index = counting.alloc_index;
+    counting.resize_fail_index = counting.resize_index;
+    try testMux(gpa, &file.writer, &m, 100, 5000);
+    // Its webcam gone for a while, back, and gone to the end.
+    try m.pause(&file.writer);
+    try testMux(gpa, &file.writer, &m, 5500, 6000);
+    try m.pause(&file.writer);
+    try m.finish(gpa, &file.writer, testFrameTime(9000));
+}
+
 test "a muxer restored from a checkpoint, its fragment's frames added again, writes what it would have" {
     const gpa = std.testing.allocator;
     var whole: std.Io.Writer.Allocating = .init(gpa);
     defer whole.deinit();
-    var a: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333 };
+    var a_points: [4]SeekPoint = undefined;
+    var a: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .seek_points = .{ .buf = &a_points } };
     defer a.deinit(gpa);
     try testMux(gpa, &whole.writer, &a, 0, test_frames);
     try a.finish(gpa, &whole.writer, null);
@@ -1500,7 +1554,8 @@ test "a muxer restored from a checkpoint, its fragment's frames added again, wri
         errdefer std.debug.print("checkpointed after frame {d}\n", .{at});
         var part: std.Io.Writer.Allocating = .init(gpa);
         defer part.deinit();
-        var b: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333 };
+        var b_points: [64]SeekPoint = undefined;
+        var b: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .seek_points = .{ .buf = &b_points } };
         defer b.deinit(gpa);
         try testMux(gpa, &part.writer, &b, 0, at + 1);
         // What a checkpoint saves: the state the pending fragment started from, and its first
@@ -1510,39 +1565,43 @@ test "a muxer restored from a checkpoint, its fragment's frames added again, wri
         if (saved.replay) |r| try std.testing.expectEqual(at + 1 - r.tag, r.frames);
         // The file as far as it got: no more than the checkpoint says (what's after is
         // overwritten).
-        var restored: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333 };
+        var restored_points: [4]SeekPoint = undefined;
+        var restored: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .seek_points = .{ .buf = &restored_points } };
         restored.restore(saved.state);
         part.writer.end = @intCast(restored.len());
 
         var c = restored;
         defer c.deinit(gpa);
-        try scan(&c, gpa, TestSource{ .bytes = part.written() }, c.len());
+        try scan(&c, TestSource{ .bytes = part.written() }, c.len());
         try testMux(gpa, &part.writer, &c, replay_from, test_frames);
         try c.finish(gpa, &part.writer, null);
         try std.testing.expectEqualSlices(u8, whole.written(), part.written());
     }
 
     // A file that isn't what the checkpoint says: cut short, or with a fragment missing.
-    var b: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333 };
+    var b_points: [64]SeekPoint = undefined;
+    var b: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .seek_points = .{ .buf = &b_points } };
     defer b.deinit(gpa);
     var part: std.Io.Writer.Allocating = .init(gpa);
     defer part.deinit();
     try testMux(gpa, &part.writer, &b, 0, 25);
     const saved = b.checkpoint();
-    var d: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333 };
+    var d_points: [64]SeekPoint = undefined;
+    var d: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .seek_points = .{ .buf = &d_points } };
     defer d.deinit(gpa);
     d.restore(saved.state);
-    try std.testing.expectError(error.BadFragment, scan(&d, gpa, TestSource{ .bytes = part.written() }, d.len() - 1));
-    d.seek_points.clearRetainingCapacity();
+    try std.testing.expectError(error.BadFragment, scan(&d, TestSource{ .bytes = part.written() }, d.len() - 1));
+    d.seek_points = .{ .buf = &d_points };
     d.state.started.sequence += 1;
-    try std.testing.expectError(error.BadFragment, scan(&d, gpa, TestSource{ .bytes = part.written() }, d.len()));
+    try std.testing.expectError(error.BadFragment, scan(&d, TestSource{ .bytes = part.written() }, d.len()));
 }
 
 test "a gap too long for a frame's duration starts a new fragment" {
     const gpa = std.testing.allocator;
     var file: std.Io.Writer.Allocating = .init(gpa);
     defer file.deinit();
-    var m: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333 };
+    var m_points: [64]SeekPoint = undefined;
+    var m: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .seek_points = .{ .buf = &m_points } };
     defer m.deinit(gpa);
     var frame_buf: [4096]u8 = undefined;
     const gap: u64 = std.math.maxInt(u32) + 1;
@@ -1562,7 +1621,8 @@ test "frames shown in any order are taken; one decoded no later than the last is
     const gpa = std.testing.allocator;
     var file: std.Io.Writer.Allocating = .init(gpa);
     defer file.deinit();
-    var m: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333 };
+    var m_points: [64]SeekPoint = undefined;
+    var m: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .seek_points = .{ .buf = &m_points } };
     defer m.deinit(gpa);
     var frame_buf: [4096]u8 = undefined;
     try m.add(gpa, &file.writer, testFrame(&frame_buf, true, 50, &test_sps), 1000, 500, true, 0);
@@ -1580,12 +1640,13 @@ test "a paused file carries on with a new stream after the gap, each frame shown
     const gpa = std.testing.allocator;
     var file: std.Io.Writer.Allocating = .init(gpa);
     defer file.deinit();
-    var m: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .novideo = &test_novideo };
+    var m_points: [64]SeekPoint = undefined;
+    var m: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .novideo = &test_novideo, .seek_points = .{ .buf = &m_points } };
     defer m.deinit(gpa);
     var frame_buf: [4096]u8 = undefined;
     // Ten frames, decoded 700 us ahead of when they're shown (as testMux's encoder).
     try testMux(gpa, &file.writer, &m, 0, 10);
-    try m.pause(gpa, &file.writer);
+    try m.pause(&file.writer);
     // Written out: nothing pending to hold the journal back.
     try std.testing.expectEqual(0, m.pendingFrames());
     // A minute later, another encoder: its first frames before a keyframe can't be decoded
@@ -1620,10 +1681,11 @@ test "a file whose webcam is gone at the end shows NO VIDEO to the end" {
     const gpa = std.testing.allocator;
     var file: std.Io.Writer.Allocating = .init(gpa);
     defer file.deinit();
-    var m: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .novideo = &test_novideo };
+    var m_points: [64]SeekPoint = undefined;
+    var m: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .novideo = &test_novideo, .seek_points = .{ .buf = &m_points } };
     defer m.deinit(gpa);
     try testMux(gpa, &file.writer, &m, 0, 10);
-    try m.pause(gpa, &file.writer);
+    try m.pause(&file.writer);
     // Gone for 10.25 s: ten whole runs, then a keyframe cut short.
     const gap = testFrameTime(9) + 333_333;
     const end = gap + 10 * timescale + timescale / 4;
@@ -1633,7 +1695,7 @@ test "a file whose webcam is gone at the end shows NO VIDEO to the end" {
     try expectFilled(frags, gap, end);
     try std.testing.expectEqual(1, frags[frags.len - 1].frames);
     // Each run is a seek point, and the file lasts to the end.
-    try std.testing.expectEqual(frags.len, m.seek_points.items.len);
+    try std.testing.expectEqual(frags.len, m.seek_points.len);
     const p = m.patches(&.{});
     try std.testing.expectEqual(end / 10_000, std.mem.readInt(u64, &p.mehd_duration.bytes, .big));
 }
@@ -1650,7 +1712,8 @@ test "a keyframe whose init segment can't be made leaves the muxer as it was" {
     const gpa = std.testing.allocator;
     var file: std.Io.Writer.Allocating = .init(gpa);
     defer file.deinit();
-    var m: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333 };
+    var m_points: [64]SeekPoint = undefined;
+    var m: TestMuxer = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .seek_points = .{ .buf = &m_points } };
     defer m.deinit(gpa);
     var frame_buf: [4096]u8 = undefined;
     // An SPS cut short: no profile's worth of fields to read.

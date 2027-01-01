@@ -1284,10 +1284,12 @@ test "the encoders give back every frame they take, at its time, make keyframes 
     }
 }
 
+var test_seek_points: [64]mp4.SeekPoint = undefined;
+
 /// Muxes what an encoder gives into an MP4, for the playback test.
 const TestMuxSink = struct {
     gpa: std.mem.Allocator,
-    muxer: mp4.Muxer(u64) = .{ .width = 640, .height = 480, .nominal_duration = 333_333 },
+    muxer: mp4.Muxer(u64) = .{ .width = 640, .height = 480, .nominal_duration = 333_333, .seek_points = .{ .buf = &test_seek_points } },
     file: std.Io.Writer.Allocating,
     frame: std.ArrayList(u8) = .empty,
     /// The frames it gave, and whether any came out shown before one given ahead of it.
@@ -1448,7 +1450,7 @@ test "a webcam's file shows NO VIDEO, its encoder's, before its first frame, in 
     const frame_time = 333_333;
     for ([2]u64{ 10_000_000, 40_000_000 }, 0..) |from, pass| {
         if (pass == 1) {
-            try sink.muxer.pause(gpa, &sink.file.writer);
+            try sink.muxer.pause(&sink.file.writer);
             try e.forceKeyframe(&p);
         }
         for (0..30) |n| {
@@ -1461,7 +1463,7 @@ test "a webcam's file shows NO VIDEO, its encoder's, before its first frame, in 
         }
         try e.drain(&sink, &p);
     }
-    try sink.muxer.pause(gpa, &sink.file.writer);
+    try sink.muxer.pause(&sink.file.writer);
     try sink.muxer.finish(gpa, &sink.file.writer, 70_000_000);
     const bytes = sink.file.written();
     const patches = sink.muxer.patches(&.{});

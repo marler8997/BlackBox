@@ -139,7 +139,7 @@ fn exitIfEmulated() void {
 /// crash report file. It's deleted when nothing leaked; otherwise we panic, saying where the
 /// leaks are.
 /// Panics with `what` if the allocator leaked, after the leaks were written to the crash report.
-fn checkLeaks(debug_allocator: *std.heap.DebugAllocator(.{}), comptime what: []const u8) void {
+fn checkLeaks(debug_allocator: anytype, comptime what: []const u8) void {
     prepareCrashReport();
     if (debug_allocator.deinit() == .ok) {
         if (global.crash_report.? == .file) {
@@ -870,7 +870,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
             if (r != w.recording) return 0;
             const f = r.failure(wparam);
             // As much as fits where it's shown.
-            const message: bb.Message = .init("{f}", .{f.problem});
+            const message: bb.Message = .init("{f}", .{f});
             const shown = if (f.id != 0) bb.setSourceRecordError(f.id, message) else blk: {
                 // If it stops, the recording can't go on.
                 if (f.stops) bb.recordingFailed(message) else bb.setProblem(message);
@@ -1259,7 +1259,7 @@ fn stopRecording(w: *Window) void {
     w.recording = null;
 }
 
-fn checkRecordingLeaks(debug_allocator: *std.heap.DebugAllocator(.{})) void {
+fn checkRecordingLeaks(debug_allocator: *record.DebugAllocator) void {
     checkLeaks(debug_allocator, "the recording leaked memory");
 }
 

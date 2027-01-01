@@ -14,6 +14,9 @@
 //! the writer drains the old ring, then returns it to the pool. A source's ring settles at a
 //! size the writer keeps up with, so memory stabilizes, and nothing is allocated per packet.
 //!
+//! What a source needs is allocated when it's added. While sources aren't being added or
+//! removed, nothing in the recording allocates, except to grow a buffer that's too small.
+//!
 //! The writer only gets data out of memory: raw, flushed every second, so a crash or a power
 //! cut loses little. Compressing is slower and can wait: the compressor reads the journal back
 //! behind the writer at background priority and deletes each segment once done with it. If it
@@ -327,7 +330,8 @@ fn sameKind(a: Problem, b: Problem) bool {
     };
 }
 
-/// At least as many as sameKind tells apart, for a track or for the recording.
+/// At least as many as sameKind tells apart, for a track or for the recording. (A video file that
+/// can't be deleted is the recording's, but takes its track's room.)
 const problem_kinds = std.enums.values(std.meta.Tag(Problem)).len + std.enums.values(std.meta.Tag(Problem.DoneFile)).len + std.enums.values(FileProblem.Action).len;
 
 /// A track's file couldn't be made, written, finished or recovered. Small and plain: it's
@@ -449,10 +453,13 @@ pub const Corruption = union(enum) {
     }
 };
 
+/// With a limit, so a test can have any allocation fail.
+pub const DebugAllocator = std.heap.DebugAllocator(.{ .enable_memory_limit = true });
+
 pub const Recording = struct {
     /// Everything the recording allocates. Its own allocator in debug builds, so a leak
     /// shows when the recording is destroyed instead of when the program exits.
-    debug_allocator: std.heap.DebugAllocator(.{}) = .init,
+    debug_allocator: DebugAllocator = .init,
     /// Where failed_msg and finished_msg go. Null in tests, which drive a recording directly.
     hwnd: ?win32.HWND,
     /// The recording's folder: its journal segments while recording (each deleted once
@@ -719,7 +726,7 @@ pub const Recording = struct {
 
     /// From the window's thread, after finished_msg (or to wait for it). `checkLeaks` checks
     /// the recording's allocator in debug builds.
-    pub fn destroy(r: *Recording, comptime checkLeaks: fn (*std.heap.DebugAllocator(.{})) void) void {
+    pub fn destroy(r: *Recording, comptime checkLeaks: fn (*DebugAllocator) void) void {
         // The compressor joins the writer before it finishes.
         r.compressor_thread.join();
         win32.closeHandle(r.lock_file);
@@ -1557,6 +1564,8 @@ const VideoOut = struct {
 };
 
 const video_write_buffer_len = 64 * 1024;
+/// 18 hours of keyframes, one every 2 seconds, before any are left out (see mp4.SeekPoints).
+const seek_points_len = 32 * 1024;
 
 const Compressor = struct {
     recording: *Recording,
@@ -1918,6 +1927,7 @@ fn freeVideo(gpa: std.mem.Allocator, t: *VideoOut) void {
     gpa.free(t.encoder_name);
     gpa.free(t.novideo);
     gpa.free(t.writer.interface.buffer);
+    gpa.free(t.muxer.seek_points.buf);
     t.muxer.deinit(gpa);
 }
 
@@ -2596,7 +2606,7 @@ fn loadCheckpoint(c: *Compressor) Corrupt!u64 {
         t.phase = if (t.restore_paused) .paused else .open;
         t.writer.handle = h;
         // The file as far as it got: what the checkpoint says, with its seek points.
-        mp4.scan(&t.muxer, gpa, FileSource{ .handle = h }, len) catch |err| {
+        mp4.scan(&t.muxer, FileSource{ .handle = h }, len) catch |err| {
             videoFailed(c, t, .recover, switch (err) {
                 error.ReadFailed => @backingInt(win32.GetLastError()),
                 error.BadFragment => @backingInt(win32.ERROR_INVALID_DATA),
@@ -2701,8 +2711,9 @@ fn readChunks(c: *Compressor, end: u64) Corrupt!bool {
         const payload_len: usize = if (h.kind == .padding) 0 else h.len;
         if (header_len + payload_len > c.chunk.len) {
             const gpa = c.allocator();
+            const len = @max(header_len + payload_len, c.chunk.len * 2);
             gpa.free(c.chunk);
-            c.chunk = gpa.alignedAlloc(u8, .@"16", header_len + payload_len) catch @panic("out of memory");
+            c.chunk = gpa.alignedAlloc(u8, .@"16", len) catch @panic("out of memory");
         }
         const payload = c.chunk[header_len..][0..payload_len];
         if (!try readAt(c, payload, at + header_len) or h.computeCrc(&.{payload}) != h.crc) {
@@ -2784,7 +2795,7 @@ fn processChunk(c: *Compressor, h: journal.Header, payload: []const u8, place: J
                     .unopened, .open => if (!h.flags.recording_end) {
                         // Its frames so far out to its file, so the journal can go; the file
                         // waits for the webcam to come back (startVideo), or the end.
-                        t.muxer.pause(c.allocator(), &t.writer.interface) catch
+                        t.muxer.pause(&t.writer.interface) catch
                             return videoFailed(c, t, .write, @backingInt(t.writer.err.?), null);
                         t.phase = .paused;
                     },
@@ -3045,6 +3056,7 @@ fn newVideo(c: *Compressor, id: u32, start: journal.VideoTrackStart) VideoOut {
             .height = start.height,
             .nominal_duration = @intCast(@min(std.math.maxInt(u32), @as(u64, mp4.timescale) * start.fps_den / start.fps_num)),
             .novideo = novideo,
+            .seek_points = .{ .buf = gpa.alloc(mp4.SeekPoint, seek_points_len) catch @panic("out of memory") },
         },
     };
 }
@@ -4558,7 +4570,7 @@ test "a video fragment made again from fewer frames than its checkpoint had is c
         .encoder_name = "",
         .novideo = "",
         .writer = undefined,
-        .muxer = .{ .width = 640, .height = 480, .nominal_duration = 1 },
+        .muxer = .{ .width = 640, .height = 480, .nominal_duration = 1, .seek_points = .{ .buf = &.{} } },
         .phase = .open,
         // Owed 3 frames, made again from 2.
         .replay = .{ .number = 10, .frames = 3 },
@@ -4809,6 +4821,54 @@ test "a failure that repeats is counted, and reporting one never allocates" {
     try freeTestRecording(r);
 }
 
+test "a recording allocates nothing while its devices stay the same" {
+    // Only debug builds allocate from debug_allocator, which has the limit.
+    if (builtin.mode != .debug) return error.SkipZigTest;
+    global_gpa = std.testing.allocator;
+    const gpa = std.testing.allocator;
+    const kernel = try gpa.create(resample.Kernel);
+    defer gpa.destroy(kernel);
+    kernel.init();
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+
+    const r = testRecording(root, false);
+    const ticks = 4000;
+    r.start_qpc = qpc100ns() - (ticks / 100 + 1) * 10_000_000;
+    r.segment_capacity = test_journal_capacity;
+    var err: win32.WIN32_ERROR = undefined;
+    r.segment = r.openSegment(0, test_journal_capacity, 0, &err) catch win32.panicWin32("openSegment", err);
+    var c: Compressor = .{ .recording = r, .chunk = try r.allocator().alignedAlloc(u8, .@"16", @sizeOf(journal.Header)), .kernel = kernel };
+    try std.testing.expect(try startCompressor(&c));
+    var sim: Sim = .{ .gpa = gpa, .start_qpc = r.start_qpc };
+    defer sim.deinit();
+    const always: []const [2]u32 = &.{.{ 0, ticks + 1 }};
+    for (&sim.tracks) |*st| st.spans = always;
+    sim.video.spans = always;
+    for (0..ticks) |t| {
+        const tick: u32 = @intCast(t);
+        // Its buffers have grown by now: any allocation from here on panics.
+        if (tick == 1000) r.debug_allocator.requested_memory_limit = 0;
+        try sim.tick(r, tick);
+        if (tick % flush_every == 0) flushSegment(r);
+        if (tick % compressor_every == 0) {
+            _ = try advance(&c, r.progress.load(.acquire));
+            logFailures(&c);
+        }
+        if (tick > 0 and tick % checkpoint_every == 0) checkpoint(&c);
+    }
+    r.debug_allocator.requested_memory_limit = std.math.maxInt(usize);
+    writeChunk(r, .{ .len = 0, .track = 0, .seq = 0, .kind = .recording_end }, &.{});
+    flushSegment(r);
+    win32.closeHandle(r.segment);
+    while (try advance(&c, r.progress.load(.acquire)) != .ended) {}
+    try finish(&c);
+    r.allocator().free(c.chunk);
+    try std.testing.expectEqual(0, r.failures.items.len);
+    try freeTestRecording(r);
+}
+
 test "an event is logged with its time, and a failure once" {
     global_gpa = std.testing.allocator;
     var root_buf: PathBuf = undefined;
@@ -4977,7 +5037,7 @@ test "a recording starts and stops, or says why it couldn't start" {
     };
     try std.testing.expectEqual(@intFromPtr(r), @as(usize, @bitCast(msg.lParam)));
     r.destroy(struct {
-        fn check(debug_allocator: *std.heap.DebugAllocator(.{})) void {
+        fn check(debug_allocator: *DebugAllocator) void {
             if (debug_allocator.deinit() == .leak) std.debug.panic("the recording leaked memory", .{});
         }
     }.check);
