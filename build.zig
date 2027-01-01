@@ -1,6 +1,12 @@
 const winsdk_channel = "vs18-stable";
 const winsdk_version = "10.0.28000.6";
 
+const nv12_shaders = [_]struct { entry: []const u8, profile: []const u8 }{
+    .{ .entry = "triangleVertex", .profile = "vs_5_0" },
+    .{ .entry = "lumaPixel", .profile = "ps_5_0" },
+    .{ .entry = "chromaPixel", .profile = "ps_5_0" },
+};
+
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
@@ -32,19 +38,18 @@ pub fn build(b: *std.Build) void {
         break :blk b.dependency("winrt", .{ .winmds = winmds }).module("winrt");
     };
 
-    // Screen capture's BGRA-to-NV12 shader.
-    const nv12_cso = blk: {
+    // Screen capture's BGRA-to-NV12 shaders.
+    var shaders: [nv12_shaders.len]std.Build.LazyPath = undefined;
+    for (nv12_shaders, &shaders) |shader, *cso| {
         const fxc = b.addRunArtifact(b.dependency("fxc", .{
             .channel = winsdk_channel,
             .sdk_version = winsdk_version,
             .lock_file = b.path("tools/fxc.lock"),
         }).artifact("fxc"));
-        fxc.addArgs(&.{ "-T", "cs_5_0", "-O3", "-WX", "-Fo" });
-        const cso = fxc.addOutputFileArg("nv12.cso");
+        fxc.addArgs(&.{ "-T", shader.profile, "-E", shader.entry, "-O3", "-WX", "-Fo" });
+        cso.* = fxc.addOutputFileArg(b.fmt("{s}.cso", .{shader.entry}));
         fxc.addFileArg(b.path("src/nv12.hlsl"));
-        break :blk cso;
-    };
-    b.step("shaders", "Compile the shaders into zig-out").dependOn(&b.addInstallFile(nv12_cso, "nv12.cso").step);
+    }
 
     // std patched with staticio: std.Io dispatch is static, so only reachable Io operations
     // are compiled in (see std_options.io_vtable in src/win32.zig).
@@ -88,6 +93,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .win32 = win32_mod,
             .winrt = winrt_mod,
+            .shaders = shaders,
             .wintrace = wintrace_mod,
             .dialog = dialog_mod,
             .std = patched_std,
@@ -101,6 +107,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .win32 = win32_mod,
             .winrt = winrt_mod,
+            .shaders = shaders,
             .wintrace = wintrace_mod,
             .dialog = dialog_mod,
             .std = patched_std,
@@ -193,6 +200,8 @@ const Shared = struct {
     optimize: std.builtin.OptimizeMode,
     win32: *std.Build.Module,
     winrt: *std.Build.Module,
+    /// nv12_shaders, compiled.
+    shaders: [nv12_shaders.len]std.Build.LazyPath,
     wintrace: *std.Build.Module,
     dialog: *std.Build.Module,
     std: *std.Build.Module,
@@ -227,6 +236,8 @@ fn addArch(b: *std.Build, cpu_arch: std.Target.Cpu.Arch, shared: Shared) Arch {
             .{ .name = "dialog", .module = shared.dialog },
         },
     });
+    for (nv12_shaders, shared.shaders) |shader, cso|
+        gui_mod.addAnonymousImport(b.fmt("{s}.cso", .{shader.entry}), .{ .root_source_file = cso });
     gui_mod.addWin32ResourceFile(.{
         .file = b.path("src/win32.rc"),
         .include_paths = &.{shared.ico.dirname()},

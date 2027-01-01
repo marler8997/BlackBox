@@ -1,44 +1,48 @@
-// A captured screen (BGRA) to NV12, what the encoders take: BT.709, limited range. One thread
-// a 2x2 block: its four lumas, and its chroma from their average (a 2x2 box filter). The
-// output is the source rounded up to even sizes; texels past the source's edge repeat it.
-// Compiled by build.zig with fxc (cs_5_0).
+// A captured picture (BGRA) to NV12, what the encoders take: BT.709, limited range. One draw
+// for each of its planes, luma then chroma. Compiled by build.zig with fxc.
+//
+// Not a compute shader: on Intel's integrated GPUs that took three times as long.
 
 Texture2D<float4> src : register(t0);
-RWTexture2D<unorm float> luma : register(u0);
-RWTexture2D<unorm float2> chroma : register(u1);
+
+cbuffer Constants : register(b0) {
+    // The picture is the source's top left. What's left of the output is black.
+    int2 picture_size;
+};
 
 static const float kr = 0.2126;
 static const float kb = 0.0722;
 static const float3 luma_weights = float3(kr, 1.0 - kr - kb, kb);
 
-float lumaOf(float3 rgb) {
-    return dot(rgb, luma_weights);
+// A triangle that covers the whole output.
+float4 triangleVertex(uint id : SV_VertexID) : SV_Position {
+    return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);
 }
 
-[numthreads(16, 16, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint out_w, out_h;
-    luma.GetDimensions(out_w, out_h);
-    if (id.x * 2 >= out_w || id.y * 2 >= out_h) return;
-    uint src_w, src_h;
-    src.GetDimensions(src_w, src_h);
-    const uint2 last = uint2(src_w - 1, src_h - 1);
+// The picture's edges repeat past it.
+float3 colorAt(int2 p) {
+    return src.Load(int3(clamp(p, 0, picture_size - 1), 0)).rgb;
+}
 
-    const uint2 p = id.xy * 2;
-    const float3 c00 = src.Load(int3(min(p, last), 0)).rgb;
-    const float3 c10 = src.Load(int3(min(p + uint2(1, 0), last), 0)).rgb;
-    const float3 c01 = src.Load(int3(min(p + uint2(0, 1), last), 0)).rgb;
-    const float3 c11 = src.Load(int3(min(p + uint2(1, 1), last), 0)).rgb;
+// Limited range: luma 16..235, chroma 16..240 around 128, of 255.
+float lumaPixel(float4 position : SV_Position) : SV_Target {
+    const int2 p = position.xy;
+    // By 2x2 block, as the chroma is.
+    const float3 color = any((p & ~1) >= picture_size) ? 0 : colorAt(p);
+    return (16.0 + 219.0 * dot(color, luma_weights)) / 255.0;
+}
 
-    // Limited range: luma 16..235, chroma 16..240 around 128, of 255.
-    luma[p] = (16.0 + 219.0 * lumaOf(c00)) / 255.0;
-    luma[p + uint2(1, 0)] = (16.0 + 219.0 * lumaOf(c10)) / 255.0;
-    luma[p + uint2(0, 1)] = (16.0 + 219.0 * lumaOf(c01)) / 255.0;
-    luma[p + uint2(1, 1)] = (16.0 + 219.0 * lumaOf(c11)) / 255.0;
-
-    const float3 avg = (c00 + c10 + c01 + c11) * 0.25;
-    const float y = lumaOf(avg);
-    const float cb = (avg.b - y) / (2.0 * (1.0 - kb));
-    const float cr = (avg.r - y) / (2.0 * (1.0 - kr));
-    chroma[id.xy] = (128.0 + 224.0 * float2(cb, cr)) / 255.0;
+float2 chromaPixel(float4 position : SV_Position) : SV_Target {
+    const int2 p = int2(position.xy) * 2;
+    float3 color = 0;
+    // H.264's default place for chroma samples, which players assume: at the block's left
+    // column, between its two rows.
+    if (all(p < picture_size)) {
+        for (int y = 0; y < 2; y++)
+            color += colorAt(p + int2(-1, y)) + 2.0 * colorAt(p + int2(0, y)) + colorAt(p + int2(1, y));
+        color /= 8.0;
+    }
+    const float y = dot(color, luma_weights);
+    const float2 cb_cr = float2((color.b - y) / (2.0 * (1.0 - kb)), (color.r - y) / (2.0 * (1.0 - kr)));
+    return (128.0 + 224.0 * cb_cr) / 255.0;
 }
