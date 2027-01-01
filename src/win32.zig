@@ -62,14 +62,11 @@ fn onPanic(msg: []const u8, ret_addr: ?usize) noreturn {
         global.panic_state = .log;
         prepareCrashReport();
         // Before the message box, which may never be dismissed.
-        var buf: [256]u8 = undefined;
-        var report = reportWriter(&buf);
-        const w = &report;
-        write: {
-            w.print("panic: {s}\n", .{msg}) catch break :write;
-            wintrace.writeCurrentStackTrace(w, ret_addr orelse @returnAddress()) catch break :write;
-            w.flush() catch break :write;
-        }
+        writePanic(msg, ret_addr orelse @returnAddress()) catch switch (global.crash_report.?) {
+            .file => global.crash_report = .{ .write_failed = win32.GetLastError() },
+            // There's no file to write to, which the message box says.
+            .no_path, .file_failed, .write_failed => {},
+        };
     }
     if (global.panic_state == .log) {
         global.panic_state = .msgbox;
@@ -77,6 +74,16 @@ fn onPanic(msg: []const u8, ret_addr: ?usize) noreturn {
     }
     // Not std.debug.defaultPanic, which would print the message and trace again.
     std.process.abort();
+}
+
+/// On WriteFailed, GetLastError says why.
+fn writePanic(msg: []const u8, ret_addr: usize) error{WriteFailed}!void {
+    var buf: [256]u8 = undefined;
+    var report = reportWriter(&buf);
+    const w = &report;
+    try w.print("panic: {s}\n", .{msg});
+    try wintrace.writeCurrentStackTrace(w, ret_addr);
+    try w.flush();
 }
 
 /// The crash report (stderr, once prepareCrashReport points it at the file), written
@@ -181,7 +188,19 @@ fn formatReportNote(_: void, w: *std.Io.Writer) std.Io.Writer.Error!void {
         .file => try w.print("Details were saved to {f}", .{std.unicode.fmtUtf16Le(global.crash_path.?)}),
         .no_path => try w.writeAll("Details couldn't be saved, this happened before the crash report file was named."),
         .file_failed => |e| try w.print("Details couldn't be saved to {f}: {f}", .{ std.unicode.fmtUtf16Le(global.crash_path.?), e }),
+        .write_failed => |e| try w.print("Not all details could be saved to {f}: {f}", .{ std.unicode.fmtUtf16Le(global.crash_path.?), e }),
     }
+    // Whichever thread crashed, the recordings are still there: only the window's thread frees
+    // them, after it takes them out of these.
+    const window = if (global.window) |*window| window else return;
+    if (window.recording == null and window.finishing.items.len == 0) return;
+    try w.writeAll("\n\nTo finish what was being recorded, close this and run:");
+    for (window.finishing.items) |r| try writeRecoverCommand(w, r);
+    if (window.recording) |r| try writeRecoverCommand(w, r);
+}
+
+fn writeRecoverCommand(w: *std.Io.Writer, r: *const record.Recording) std.Io.Writer.Error!void {
+    try w.print("\nblackbox recover \"{f}\"", .{std.unicode.fmtUtf16Le(r.dir)});
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +216,7 @@ const global = struct {
         file,
         no_path,
         file_failed: win32.WIN32_ERROR,
+        write_failed: win32.WIN32_ERROR,
     } = null;
     /// For allocations that come and go. See main.
     var gpa: std.mem.Allocator = undefined;
@@ -325,7 +345,7 @@ const Window = struct {
         stopMeters(w);
         // Closing while recording keeps what was recorded: the files are finished first.
         if (w.recording != null) stopRecording(w);
-        for (w.finishing.items) |r| r.destroy(checkRecordingLeaks);
+        while (w.finishing.pop()) |r| r.destroy(checkRecordingLeaks);
         w.finishing.deinit(global.gpa);
         for (w.captures.items) |c| c.destroy();
         w.captures.deinit(global.gpa);
@@ -662,7 +682,8 @@ pub fn main() void {
 
         var windir_buf: [max_path]u16 = undefined;
         const windir_len = win32.GetWindowsDirectoryW(@ptrCast(&windir_buf), windir_buf.len);
-        if (windir_len == 0 or windir_len >= windir_buf.len) win32.panicWin32("GetWindowsDirectory", win32.GetLastError());
+        if (windir_len == 0) win32.panicWin32("GetWindowsDirectory", win32.GetLastError());
+        if (windir_len >= windir_buf.len) std.debug.panic("the Windows folder's path is too long, {d} characters", .{windir_len});
         windir_buf[windir_len] = 0;
         var sys_root_buf: [max_path]u16 = undefined;
         if (0 == win32.GetVolumePathNameW(windir_buf[0..windir_len :0], @ptrCast(&sys_root_buf), sys_root_buf.len))
@@ -2332,6 +2353,47 @@ test toWide {
     // Half a surrogate pair, as Windows allows in a device's name.
     try std.testing.expectEqualSlices(u16, &.{ 'M', 0xD83C, 'c' }, toWide("M\xED\xA0\xBCc", &buf));
     try std.testing.expectEqualSlices(u16, win32.L("abc"), toWide("abc\u{1F3A4}", &buf));
+}
+
+test "a crash says when its report couldn't be written, and how to finish the recordings" {
+    global.crash_path = win32.L("C:\\crash.txt");
+    const stderr = std.os.windows.peb().ProcessParameters.hStdError;
+    // Open only for reading.
+    const handle = win32.CreateFileW(win32.L("NUL"), win32.FILE_GENERIC_READ, .{ .READ = 1, .WRITE = 1 }, null, win32.OPEN_EXISTING, win32.FILE_ATTRIBUTE_NORMAL, null);
+    if (handle == win32.INVALID_HANDLE_VALUE) win32.panicWin32("CreateFile(NUL)", win32.GetLastError());
+    defer win32.closeHandle(handle);
+    {
+        std.os.windows.peb().ProcessParameters.hStdError = handle;
+        defer std.os.windows.peb().ProcessParameters.hStdError = stderr;
+        try std.testing.expectError(error.WriteFailed, writePanic("test", @returnAddress()));
+        global.crash_report = .{ .write_failed = win32.GetLastError() };
+    }
+    defer {
+        global.crash_path = null;
+        global.crash_report = null;
+        global.window = null;
+    }
+    try std.testing.expectEqual(win32.ERROR_ACCESS_DENIED, global.crash_report.?.write_failed);
+    const note: std.fmt.Alt(void, formatReportNote) = .{ .data = {} };
+    // Windows gives the error's text, in the user's language.
+    const not_saved = "Not all details could be saved to C:\\crash.txt: {f}";
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectFmt(try std.fmt.bufPrint(&buf, not_saved, .{win32.ERROR_ACCESS_DENIED}), "{f}", .{note});
+
+    var recordings: [2]record.Recording = undefined;
+    recordings[0].dir = win32.L("C:\\rec\\first one");
+    recordings[1].dir = win32.L("C:\\rec\\second one");
+    var finishing = [_]*record.Recording{&recordings[0]};
+    global.window = @as(Window, undefined);
+    global.window.?.finishing = .fromOwnedSlice(&finishing);
+    global.window.?.recording = &recordings[1];
+    try std.testing.expectFmt(try std.fmt.bufPrint(&buf, not_saved ++
+        \\
+        \\
+        \\To finish what was being recorded, close this and run:
+        \\blackbox recover "C:\rec\first one"
+        \\blackbox recover "C:\rec\second one"
+    , .{win32.ERROR_ACCESS_DENIED}), "{f}", .{note});
 }
 
 test "drawing starts over when the GPU is lost" {

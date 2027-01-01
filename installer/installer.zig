@@ -22,6 +22,7 @@ const global = struct {
         file,
         no_path,
         file_failed: win32.WIN32_ERROR,
+        write_failed: win32.WIN32_ERROR,
     } = null;
 };
 
@@ -94,14 +95,11 @@ fn onPanic(msg: []const u8, ret_addr: ?usize) noreturn {
         global.panic_state = .log;
         prepareCrashReport();
         // Before the message box, which may never be dismissed.
-        var buf: [256]u8 = undefined;
-        var report = reportWriter(&buf);
-        const w = &report;
-        write: {
-            w.print("panic: {s}\n", .{msg}) catch break :write;
-            wintrace.writeCurrentStackTrace(w, ret_addr orelse @returnAddress()) catch break :write;
-            w.flush() catch break :write;
-        }
+        writePanic(msg, ret_addr orelse @returnAddress()) catch switch (global.crash_report.?) {
+            .file => global.crash_report = .{ .write_failed = win32.GetLastError() },
+            // There's no file to write to, which the message box says.
+            .no_path, .file_failed, .write_failed => {},
+        };
     }
     if (global.panic_state == .log) {
         global.panic_state = .msgbox;
@@ -109,6 +107,16 @@ fn onPanic(msg: []const u8, ret_addr: ?usize) noreturn {
     }
     // Not std.debug.defaultPanic, which would print the message and trace again.
     std.process.abort();
+}
+
+/// On WriteFailed, GetLastError says why.
+fn writePanic(msg: []const u8, ret_addr: usize) error{WriteFailed}!void {
+    var buf: [256]u8 = undefined;
+    var report = reportWriter(&buf);
+    const w = &report;
+    try w.print("panic: {s}\n", .{msg});
+    try wintrace.writeCurrentStackTrace(w, ret_addr);
+    try w.flush();
 }
 
 /// The crash report (stderr, once prepareCrashReport points it at the file), written
@@ -167,7 +175,7 @@ fn crashMsgbox(comptime fmt: []const u8, args: anytype) void {
         break :blk text.len;
     };
     wide[len] = 0;
-    // Its failure is ignored: the report file is written, and there's nowhere left to say so.
+    // Its failure is ignored: there's nowhere left to say so.
     _ = win32.MessageBoxW(null, wide[0..len :0], win32.L("Black Box Installer crash"), .{ .ICONHAND = 1 });
 }
 
@@ -176,6 +184,7 @@ fn formatReportNote(_: void, w: *std.Io.Writer) std.Io.Writer.Error!void {
         .file => try w.print("Details were saved to {f}", .{std.unicode.fmtUtf16Le(global.crash_path.?)}),
         .no_path => try w.writeAll("Details couldn't be saved, this happened before the crash report file was named."),
         .file_failed => |e| try w.print("Details couldn't be saved to {f}: {f}", .{ std.unicode.fmtUtf16Le(global.crash_path.?), e }),
+        .write_failed => |e| try w.print("Not all details could be saved to {f}: {f}", .{ std.unicode.fmtUtf16Le(global.crash_path.?), e }),
     }
 }
 
@@ -322,7 +331,7 @@ fn machineArch() payload.Arch {
     var process: win32.IMAGE_FILE_MACHINE = undefined;
     var native: win32.IMAGE_FILE_MACHINE = undefined;
     if (0 == win32.IsWow64Process2(win32.GetCurrentProcess(), &process, &native))
-        win32.panicWin32("IsWow64Process2", win32.GetLastError());
+        dialogExit("Couldn't tell what kind of PC this is: {f}", .{win32.GetLastError()});
     return switch (native) {
         .AMD64 => .x86_64,
         .ARM64 => .aarch64,
@@ -331,7 +340,7 @@ fn machineArch() payload.Arch {
 }
 
 fn claimMutex() void {
-    _ = win32.CreateMutexW(null, 1, win32.L("BlackBoxInstallerRunning")) orelse win32.panicWin32("CreateMutex", win32.GetLastError());
+    _ = win32.CreateMutexW(null, 1, win32.L("BlackBoxInstallerRunning")) orelse dialogExit("Couldn't check whether the installer is already running: {f}", .{win32.GetLastError()});
     if (win32.GetLastError() == .ERROR_ALREADY_EXISTS) dialogExit("Black Box Installer is already running.", .{});
 }
 
@@ -611,13 +620,13 @@ fn shortcutPath() Path {
 fn writeShortcut(dir: *const Path, exe: *const Path) void {
     {
         const hr = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED);
-        if (hr.failed) win32.panicHresult("CoInitializeEx", hr);
+        if (hr.failed) dialogExit("Couldn't make the Start Menu shortcut (CoInitializeEx): {f}", .{hr});
     }
     defer win32.CoUninitialize();
     var link: *win32.IShellLinkW = undefined;
     {
         const hr = win32.CoCreateInstance(win32.CLSID_ShellLink, null, win32.CLSCTX_INPROC_SERVER, win32.IID_IShellLinkW, @ptrCast(&link));
-        if (hr.failed) win32.panicHresult("CoCreateInstance(ShellLink)", hr);
+        if (hr.failed) dialogExit("Couldn't make the Start Menu shortcut (CoCreateInstance): {f}", .{hr});
     }
     defer _ = link.IUnknown.Release();
     for ([_]struct { []const u8, win32.HRESULT }{
@@ -628,7 +637,7 @@ fn writeShortcut(dir: *const Path, exe: *const Path) void {
     var file: *win32.IPersistFile = undefined;
     {
         const hr = link.IUnknown.QueryInterface(win32.IID_IPersistFile, @ptrCast(&file));
-        if (hr.failed) win32.panicHresult("QueryInterface(IPersistFile)", hr);
+        if (hr.failed) dialogExit("Couldn't make the Start Menu shortcut (QueryInterface): {f}", .{hr});
     }
     defer _ = file.IUnknown.Release();
     const path = shortcutPath();
@@ -677,7 +686,7 @@ const Path = struct {
     fn known(id: *const win32.Guid) Path {
         var folder: ?[*:0]u16 = null;
         const hr = win32.SHGetKnownFolderPath(id, .DEFAULT, null, &folder);
-        if (hr.failed) win32.panicHresult("SHGetKnownFolderPath", hr);
+        if (hr.failed) dialogExit("Couldn't get a folder's path from Windows (SHGetKnownFolderPath): {f}", .{hr});
         defer win32.CoTaskMemFree(folder);
         return .from(std.mem.span(folder.?));
     }
@@ -685,7 +694,7 @@ const Path = struct {
     fn temp() Path {
         var p: Path = .{};
         const n = win32.GetTempPathW(p.buf.len, @ptrCast(&p.buf));
-        if (n == 0) win32.panicWin32("GetTempPath", win32.GetLastError());
+        if (n == 0) dialogExit("Couldn't find the TEMP folder: {f}", .{win32.GetLastError()});
         if (n >= p.buf.len) dialogExit("The TEMP folder's path is longer than Windows allows.", .{});
         // It ends with a backslash, which join adds.
         p.len = n - 1;
@@ -747,7 +756,7 @@ const Path = struct {
     fn startsWithIgnoreCaseSlice(p: *const Path, prefix: []const u16) bool {
         if (prefix.len > p.len) return false;
         return switch (win32.CompareStringOrdinal(@ptrCast(p.buf[0..prefix.len].ptr), @intCast(prefix.len), @ptrCast(prefix.ptr), @intCast(prefix.len), 1)) {
-            0 => win32.panicWin32("CompareStringOrdinal", win32.GetLastError()),
+            0 => dialogExit("Couldn't compare two paths: {f}", .{win32.GetLastError()}),
             2 => true, // CSTR_EQUAL
             else => false,
         };
@@ -757,7 +766,7 @@ const Path = struct {
 fn selfPath() Path {
     var p: Path = .{};
     const n = win32.GetModuleFileNameW(null, @ptrCast(&p.buf), p.buf.len);
-    if (n == 0) win32.panicWin32("GetModuleFileName", win32.GetLastError());
+    if (n == 0) dialogExit("Couldn't find the installer's own file: {f}", .{win32.GetLastError()});
     if (n >= p.buf.len) dialogExit("The installer's path is longer than Windows allows.", .{});
     p.len = n;
     p.buf[n] = 0;
