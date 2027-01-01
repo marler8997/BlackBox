@@ -1599,27 +1599,33 @@ fn syncWindow(w: *Window) void {
     const hwnd = w.hwnd;
     win32.invalidateHwnd(hwnd);
     // Before syncMenu: the list is the menu.
-    if (bb.takeDeviceListRequest()) |kind| switch (kind) {
-        .microphone => wasapi.listDevices(global.gpa, .microphone),
-        .system_audio => wasapi.listDevices(global.gpa, .output),
-        .webcam => {
-            var buf: [2048]u8 = undefined;
-            var problems: video.ProblemLog = .{ .fixed = .fixed(&buf) };
-            webcam.listDevices(global.gpa, &problems);
-            if (problems.fixed.end > 0) {
-                const some = bb.listedDevices().len > 0;
-                // Not a menu saying there are none.
-                if (!some) _ = bb.closeMenu();
-                showError(
-                    w,
-                    if (some) "Couldn't list all webcams" else "Couldn't list webcams",
-                    if (problems.cut_short) dialog.ellipsize(&buf) else problems.fixed.buffered(),
-                    "",
-                );
-            }
-        },
-        .screen => unreachable, // no devices yet, see bb.SourceKind.hasDevice
-    };
+    if (bb.takeDeviceListRequest()) |kind| {
+        var buf: [2048]u8 = undefined;
+        var problems: video.ProblemLog = .{ .fixed = .fixed(&buf) };
+        const all_title, const some_title = switch (kind) {
+            .microphone => .{ "Couldn't list microphones", "Couldn't list all microphones" },
+            .system_audio => .{ "Couldn't list outputs", "Couldn't list all outputs" },
+            .webcam => .{ "Couldn't list webcams", "Couldn't list all webcams" },
+            .screen => unreachable, // no devices yet, see bb.SourceKind.hasDevice
+        };
+        switch (kind) {
+            .microphone => wasapi.listDevices(global.gpa, .microphone, &problems),
+            .system_audio => wasapi.listDevices(global.gpa, .output, &problems),
+            .webcam => webcam.listDevices(global.gpa, &problems),
+            .screen => unreachable,
+        }
+        if (problems.fixed.end > 0) {
+            const some = bb.listedDevices().len > 0;
+            // Not a menu saying there are none.
+            if (!some) _ = bb.closeMenu();
+            showError(
+                w,
+                if (some) some_title else all_title,
+                if (problems.cut_short) dialog.ellipsize(&buf) else problems.fixed.buffered(),
+                "",
+            );
+        }
+    }
     syncMenu(w);
     syncCaptures(w);
     syncRecording(w);

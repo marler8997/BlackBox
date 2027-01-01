@@ -675,17 +675,14 @@ fn writeNativeTypes(w: *std.Io.Writer, activate: *win32.IMFActivate, p: *video.P
         _ = source.IUnknown.Release();
     }
     var reader: ?*win32.IMFSourceReader = null;
-    {
-        const hr = win32.MFCreateSourceReaderFromMediaSource(source, null, &reader);
-        if (hr.failed) win32.panicHresult("MFCreateSourceReaderFromMediaSource", hr);
-    }
+    try video.check(p, win32.MFCreateSourceReaderFromMediaSource(source, null, &reader), "Reading a webcam's formats");
     defer _ = reader.?.IUnknown.Release();
     var index: u32 = 0;
     while (true) : (index += 1) {
         var media_type: ?*win32.IMFMediaType = null;
         const hr = reader.?.GetNativeMediaType(video.video_stream, index, &media_type);
         if (hr == win32.MF_E_NO_MORE_TYPES) break;
-        if (hr.failed) win32.panicHresult("IMFSourceReader.GetNativeMediaType", hr);
+        try video.check(p, hr, "Reading a webcam's formats");
         defer _ = media_type.?.IUnknown.Release();
         const format: video.VideoFormat = try .of(&media_type.?.IMFAttributes, p);
         try w.print("     {f}\n", .{format});

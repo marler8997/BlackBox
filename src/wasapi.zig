@@ -31,112 +31,126 @@ pub const Endpoint = enum {
 
 /// Lists the active endpoints of a kind into bb (bb.addDevice), their ids being the endpoint
 /// ids for Capture.create. On the window's thread, which must have COM initialized.
-pub fn listDevices(gpa: std.mem.Allocator, endpoint: Endpoint) void {
+pub fn listDevices(gpa: std.mem.Allocator, endpoint: Endpoint, problems: *video.ProblemLog) void {
+    var p: video.Problem = undefined;
     var enumerator: *win32.IMMDeviceEnumerator = undefined;
-    {
-        const hr = win32.CoCreateInstance(win32.CLSID_MMDeviceEnumerator, null, win32.CLSCTX_ALL, win32.IID_IMMDeviceEnumerator, @ptrCast(&enumerator));
-        if (hr.failed) win32.panicHresult("CoCreateInstance(MMDeviceEnumerator)", hr);
-    }
+    video.check(&p, win32.CoCreateInstance(win32.CLSID_MMDeviceEnumerator, null, win32.CLSCTX_ALL, win32.IID_IMMDeviceEnumerator, @ptrCast(&enumerator)), "Looking for audio devices") catch |err| switch (err) {
+        error.Failed => return problems.add(p),
+    };
     defer _ = enumerator.IUnknown.Release();
+    addDevices(gpa, enumerator, endpoint, problems);
+}
+
+fn addDevices(gpa: std.mem.Allocator, enumerator: *win32.IMMDeviceEnumerator, endpoint: Endpoint, problems: *video.ProblemLog) void {
+    var p: video.Problem = undefined;
+    readDevices(gpa, enumerator, endpoint, problems, &p) catch |err| switch (err) {
+        error.Failed => problems.add(p),
+    };
+}
+
+/// A device that can't be read goes in `problems`, and the others are still added.
+fn readDevices(gpa: std.mem.Allocator, enumerator: *win32.IMMDeviceEnumerator, endpoint: Endpoint, problems: *video.ProblemLog, p: *video.Problem) error{Failed}!void {
+    const what = "Looking for audio devices";
     var collection: ?*win32.IMMDeviceCollection = null;
-    {
-        const hr = enumerator.EnumAudioEndpoints(endpoint.flow(), win32.DEVICE_STATE_ACTIVE, &collection);
-        if (hr.failed) win32.panicHresult("EnumAudioEndpoints", hr);
-    }
+    try video.check(p, enumerator.EnumAudioEndpoints(endpoint.flow(), win32.DEVICE_STATE_ACTIVE, &collection), what);
     defer _ = collection.?.IUnknown.Release();
     // The default device's id, to mark it. None when there are no devices of the kind.
     var default_id: ?[*:0]u16 = null;
+    defer win32.CoTaskMemFree(default_id);
     {
         var default: ?*win32.IMMDevice = null;
         const hr = enumerator.GetDefaultAudioEndpoint(endpoint.flow(), win32.eConsole, &default);
-        if (hr.failed and hr != hresult_not_found) win32.panicHresult("GetDefaultAudioEndpoint", hr);
-        if (default) |d| {
-            defer _ = d.IUnknown.Release();
-            const id_hr = d.GetId(&default_id);
-            if (id_hr.failed) win32.panicHresult("IMMDevice.GetId", id_hr);
+        if (hr != hresult_not_found) {
+            try video.check(p, hr, "Looking for the default audio device");
+            defer _ = default.?.IUnknown.Release();
+            try video.check(p, default.?.GetId(&default_id), "Looking for the default audio device");
         }
     }
-    defer win32.CoTaskMemFree(default_id);
     var count: u32 = undefined;
-    {
-        const hr = collection.?.GetCount(&count);
-        if (hr.failed) win32.panicHresult("IMMDeviceCollection.GetCount", hr);
-    }
+    try video.check(p, collection.?.GetCount(&count), what);
     for (0..count) |i| {
         var device: ?*win32.IMMDevice = null;
-        {
-            const hr = collection.?.Item(@intCast(i), &device);
-            if (hr.failed) win32.panicHresult("IMMDeviceCollection.Item", hr);
-        }
+        try video.check(p, collection.?.Item(@intCast(i), &device), what);
         defer _ = device.?.IUnknown.Release();
-
-        var id: ?[*:0]u16 = null;
-        {
-            const hr = device.?.GetId(&id);
-            if (hr.failed) win32.panicHresult("IMMDevice.GetId", hr);
-        }
-        defer win32.CoTaskMemFree(id);
-
-        var props: ?*win32.IPropertyStore = null;
-        {
-            const hr = device.?.OpenPropertyStore(win32.STGM_READ, &props);
-            if (hr.failed) win32.panicHresult("IMMDevice.OpenPropertyStore", hr);
-        }
-        defer _ = props.?.IUnknown.Release();
-        var name: win32.PROPVARIANT = std.mem.zeroes(win32.PROPVARIANT);
-        {
-            const hr = props.?.GetValue(&win32.PKEY_Device_FriendlyName, &name);
-            if (hr.failed) win32.panicHresult("GetValue(PKEY_Device_FriendlyName)", hr);
-        }
-        defer _ = win32.PropVariantClear(&name);
-        const name_wide = name.Anonymous.Anonymous.Anonymous.pwszVal orelse
-            std.debug.panic("audio device {f} has no name", .{std.unicode.fmtUtf16Le(std.mem.span(id.?))});
-
-        // The format the device runs at in shared mode, Sound settings' "Default Format".
-        var device_format: win32.PROPVARIANT = std.mem.zeroes(win32.PROPVARIANT);
-        {
-            const hr = props.?.GetValue(&win32.PKEY_AudioEngine_DeviceFormat, &device_format);
-            if (hr.failed) win32.panicHresult("GetValue(PKEY_AudioEngine_DeviceFormat)", hr);
-        }
-        defer _ = win32.PropVariantClear(&device_format);
-        const format: ?bb.AudioFormat = blk: {
-            const v = &device_format.Anonymous.Anonymous;
-            if (v.vt != win32.VT_BLOB or v.Anonymous.blob.cbSize < @sizeOf(win32.WAVEFORMATEX)) break :blk null;
-            break :blk audioFormat(@ptrCast(@alignCast(v.Anonymous.blob.pBlobData.?)));
-        };
-
-        // What it physically is, as the driver says (from the jack or USB descriptors).
-        var form_factor: win32.PROPVARIANT = std.mem.zeroes(win32.PROPVARIANT);
-        {
-            const hr = props.?.GetValue(&win32.PKEY_AudioEndpoint_FormFactor, &form_factor);
-            if (hr.failed) win32.panicHresult("GetValue(PKEY_AudioEndpoint_FormFactor)", hr);
-        }
-        defer _ = win32.PropVariantClear(&form_factor);
-        const form: ?bb.Device.Form = blk: {
-            const v = &form_factor.Anonymous.Anonymous;
-            // Absent (VT_EMPTY) when the driver doesn't say.
-            if (v.vt != win32.VT_UI4) break :blk null;
-            const ff: i32 = @bitCast(v.Anonymous.ulVal);
-            break :blk switch (ff) {
-                @intFromEnum(win32.Speakers) => .speakers,
-                @intFromEnum(win32.Headphones) => .headphones,
-                @intFromEnum(win32.Headset) => .headset,
-                @intFromEnum(win32.Handset) => .handset,
-                @intFromEnum(win32.Microphone) => .microphone,
-                @intFromEnum(win32.DigitalAudioDisplayDevice) => .display,
-                // Line level, S/PDIF, digital passthrough, network, unknown: nothing to draw.
-                else => null,
-            };
-        };
-
-        bb.addDevice(.{
-            .name = std.unicode.wtf16LeToWtf8Alloc(gpa, std.mem.span(name_wide)) catch @panic("out of memory"),
-            .id = std.unicode.wtf16LeToWtf8Alloc(gpa, std.mem.span(id.?)) catch @panic("out of memory"),
-            .format = format,
-            .form = form,
-            .default = if (default_id) |d| std.mem.eql(u16, std.mem.span(d), std.mem.span(id.?)) else false,
+        bb.addDevice(readDevice(gpa, device.?, default_id, p) catch |err| switch (err) {
+            error.Failed => {
+                problems.add(p.*);
+                continue;
+            },
         });
     }
+}
+
+/// The caller owns its strings.
+fn readDevice(gpa: std.mem.Allocator, device: *win32.IMMDevice, default_id: ?[*:0]const u16, p: *video.Problem) error{Failed}!bb.Device {
+    var id: ?[*:0]u16 = null;
+    try video.check(p, device.GetId(&id), "Reading an audio device's id");
+    defer win32.CoTaskMemFree(id);
+
+    var props: ?*win32.IPropertyStore = null;
+    try video.check(p, device.OpenPropertyStore(win32.STGM_READ, &props), "Reading an audio device");
+    defer _ = props.?.IUnknown.Release();
+    var name: win32.PROPVARIANT = std.mem.zeroes(win32.PROPVARIANT);
+    try video.check(p, props.?.GetValue(&win32.PKEY_Device_FriendlyName, &name), "Reading an audio device's name");
+    defer _ = win32.PropVariantClear(&name);
+    const name_wide: []const u16 = if (name.Anonymous.Anonymous.Anonymous.pwszVal) |n| std.mem.span(n) else win32.L("Unknown");
+
+    // The format the device runs at in shared mode, Sound settings' "Default Format".
+    var device_format: win32.PROPVARIANT = std.mem.zeroes(win32.PROPVARIANT);
+    try video.check(p, props.?.GetValue(&win32.PKEY_AudioEngine_DeviceFormat, &device_format), "Reading an audio device's format");
+    defer _ = win32.PropVariantClear(&device_format);
+    const format: ?bb.AudioFormat = blk: {
+        const v = &device_format.Anonymous.Anonymous;
+        if (v.vt != win32.VT_BLOB or v.Anonymous.blob.cbSize < @sizeOf(win32.WAVEFORMATEX)) break :blk null;
+        break :blk audioFormat(@ptrCast(@alignCast(v.Anonymous.blob.pBlobData.?)));
+    };
+
+    // What it physically is, as the driver says (from the jack or USB descriptors).
+    var form_factor: win32.PROPVARIANT = std.mem.zeroes(win32.PROPVARIANT);
+    try video.check(p, props.?.GetValue(&win32.PKEY_AudioEndpoint_FormFactor, &form_factor), "Reading an audio device's kind");
+    defer _ = win32.PropVariantClear(&form_factor);
+    const form: ?bb.Device.Form = blk: {
+        const v = &form_factor.Anonymous.Anonymous;
+        // Absent (VT_EMPTY) when the driver doesn't say.
+        if (v.vt != win32.VT_UI4) break :blk null;
+        const ff: i32 = @bitCast(v.Anonymous.ulVal);
+        break :blk switch (ff) {
+            @intFromEnum(win32.Speakers) => .speakers,
+            @intFromEnum(win32.Headphones) => .headphones,
+            @intFromEnum(win32.Headset) => .headset,
+            @intFromEnum(win32.Handset) => .handset,
+            @intFromEnum(win32.Microphone) => .microphone,
+            @intFromEnum(win32.DigitalAudioDisplayDevice) => .display,
+            // Line level, S/PDIF, digital passthrough, network, unknown: nothing to draw.
+            else => null,
+        };
+    };
+
+    return .{
+        .name = std.unicode.wtf16LeToWtf8Alloc(gpa, name_wide) catch @panic("out of memory"),
+        .id = std.unicode.wtf16LeToWtf8Alloc(gpa, std.mem.span(id.?)) catch @panic("out of memory"),
+        .format = format,
+        .form = form,
+        .default = if (default_id) |d| std.mem.eql(u16, std.mem.span(d), std.mem.span(id.?)) else false,
+    };
+}
+
+test "an error listing audio devices is reported, not a crash" {
+    const t = struct {
+        fn enumAudioEndpoints(_: *const win32.IMMDeviceEnumerator, _: win32.EDataFlow, _: u32, _: ?*?*win32.IMMDeviceCollection) callconv(.winapi) win32.HRESULT {
+            return @bitCast(@as(u32, 0x800706BA)); // HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE)
+        }
+    };
+    var vtable: win32.IMMDeviceEnumerator.VTable = undefined;
+    vtable.EnumAudioEndpoints = t.enumAudioEndpoints;
+    var enumerator: win32.IMMDeviceEnumerator = .{ .vtable = &vtable };
+    bb.init(std.testing.allocator);
+    defer bb.deinit();
+    var buf: [1024]u8 = undefined;
+    var problems: video.ProblemLog = .{ .fixed = .fixed(&buf) };
+    addDevices(std.testing.allocator, &enumerator, .microphone, &problems);
+    try std.testing.expect(std.mem.startsWith(u8, problems.fixed.buffered(), "Looking for audio devices failed, error 0x800706BA\r\n"));
+    try std.testing.expectEqual(0, bb.listedDevices().len);
 }
 
 /// Live peak levels of devices, for the devices menu while it's open: each device's own meter
@@ -966,3 +980,4 @@ const wintrace = @import("wintrace");
 const bb = @import("bb.zig");
 const flac = @import("flac.zig");
 const record = @import("record.zig");
+const video = @import("video.zig");
