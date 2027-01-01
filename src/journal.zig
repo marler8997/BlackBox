@@ -209,7 +209,8 @@ pub const VideoTrackStart = extern struct {
     codec: Codec,
     /// The encoder is the GPU's.
     hardware: u8,
-    reserved0: u16 = 0,
+    color: mp4.Color,
+    reserved0: u8 = 0,
     width: u32,
     height: u32,
     /// Frames per second, as a fraction, as the camera was asked for. Frames are timed by
@@ -295,6 +296,7 @@ test "the layout on disk" {
 
     try expectOffset(VideoTrackStart, "codec", 0);
     try expectOffset(VideoTrackStart, "hardware", 1);
+    try expectOffset(VideoTrackStart, "color", 2);
     try expectOffset(VideoTrackStart, "width", 4);
     try expectOffset(VideoTrackStart, "height", 8);
     try expectOffset(VideoTrackStart, "fps_num", 12);
@@ -304,6 +306,8 @@ test "the layout on disk" {
     try expectOffset(VideoTrackStart, "file_name_len", 26);
     try expectOffset(VideoTrackStart, "encoder_name_len", 28);
     try std.testing.expectEqual(1, @intFromEnum(VideoTrackStart.Codec.h264));
+    try std.testing.expectEqual(0, @backingInt(mp4.Color.unknown));
+    try std.testing.expectEqual(1, @backingInt(mp4.Color.bt709));
 
     const h: Header = .{ .len = 0, .track = 0, .seq = 0, .kind = .audio };
     try std.testing.expectEqualStrings("BBCH", std.mem.asBytes(&h)[0..4]);
@@ -463,3 +467,4 @@ test "a padding chunk's CRC is its header's" {
 }
 
 const std = @import("std");
+const mp4 = @import("mp4.zig");

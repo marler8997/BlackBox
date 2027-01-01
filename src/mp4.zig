@@ -39,8 +39,18 @@ pub const tags_area = 4096;
 pub const Video = struct {
     width: u32,
     height: u32,
+    color: Color,
     sps: []const u8,
     pps: []const u8,
+};
+
+/// How the video's YCbCr becomes RGB. Journals have it: its values stay as they are.
+pub const Color = enum(u8) {
+    /// The file doesn't say, and players guess: by its size, or always BT.601.
+    unknown = 0,
+    /// Limited range.
+    bt709 = 1,
+    _,
 };
 
 /// What a webcam's file shows while there's no video from it (see Muxer.novideo): a run of
@@ -264,6 +274,16 @@ pub fn writeInit(buf: *[init_max_len]u8, video: Video) Error!Layout {
                                 b.int(u8, 0); // no SPS extensions
                             }
                             b.close();
+
+                            if (video.color == .bt709) {
+                                b.open("colr");
+                                b.bytes("nclx");
+                                b.int(u16, 1); // primaries
+                                b.int(u16, 1); // transfer function
+                                b.int(u16, 1); // matrix
+                                b.int(u8, 0); // limited range
+                                b.close();
+                            }
                         }
                         b.close();
                         b.close();
@@ -414,7 +434,7 @@ pub fn scan(m: anytype, source: anytype, len: u64) (error{BadFragment} || @TypeO
         .started => |s| s,
     };
     var init_buf: [init_max_len]u8 = undefined;
-    const layout = writeInit(&init_buf, .{ .width = m.width, .height = m.height, .sps = started.sets.sps(), .pps = started.sets.pps() }) catch return error.BadFragment;
+    const layout = writeInit(&init_buf, .{ .width = m.width, .height = m.height, .color = m.color, .sps = started.sets.sps(), .pps = started.sets.pps() }) catch return error.BadFragment;
     var at: u64 = layout.len;
     if (len < at) return error.BadFragment;
     var sequence: u32 = 1;
@@ -588,6 +608,7 @@ pub fn Muxer(comptime FrameTag: type) type {
     return struct {
         width: u32,
         height: u32,
+        color: Color = .unknown,
         /// The last frame's duration, when there's no next frame to measure to.
         nominal_duration: u32,
         /// What gaps show (see pause): a NoVideoRun, the webcam's encoder's frames of
@@ -704,7 +725,7 @@ pub fn Muxer(comptime FrameTag: type) type {
                     const n = try toLengthPrefixed(annex_b, &sets, out);
                     if (!sets.known()) return error.BadStream;
                     var init_buf: [init_max_len]u8 = undefined;
-                    const layout = try writeInit(&init_buf, .{ .width = m.width, .height = m.height, .sps = sets.sps(), .pps = sets.pps() });
+                    const layout = try writeInit(&init_buf, .{ .width = m.width, .height = m.height, .color = m.color, .sps = sets.sps(), .pps = sets.pps() });
                     try w.writeAll(init_buf[0..layout.len]);
                     m.state = .{ .started = .{
                         .sets = sets,
@@ -861,7 +882,7 @@ pub fn Muxer(comptime FrameTag: type) type {
             const s = &m.state.started;
             var init_buf: [init_max_len]u8 = undefined;
             // The same init segment as was written (the same sets), for its layout.
-            const layout = writeInit(&init_buf, .{ .width = m.width, .height = m.height, .sps = s.sets.sps(), .pps = s.sets.pps() }) catch unreachable;
+            const layout = writeInit(&init_buf, .{ .width = m.width, .height = m.height, .color = m.color, .sps = s.sets.sps(), .pps = s.sets.pps() }) catch unreachable;
             const end_ms = @max(s.last_time + m.nominal_duration, s.gap_end) / (timescale / movie_timescale);
             var p: Patches = undefined;
             p.mvhd_duration.offset = layout.mvhd_duration;
@@ -1236,7 +1257,7 @@ const TestBox = struct {
 
 test writeInit {
     var buf: [init_max_len]u8 = undefined;
-    const layout = try writeInit(&buf, .{ .width = 1920, .height = 1080, .sps = &test_sps, .pps = &test_pps });
+    const layout = try writeInit(&buf, .{ .width = 1920, .height = 1080, .color = .bt709, .sps = &test_sps, .pps = &test_pps });
     const bytes = buf[0..layout.len];
     var top_buf: [8]TestBox = undefined;
     const top = try TestBox.children(bytes, &top_buf);
@@ -1257,15 +1278,17 @@ test writeInit {
     var stbl_buf: [8]TestBox = undefined;
     const stbl = try TestBox.children((try TestBox.find(minf, "stbl")).body, &stbl_buf);
     const stsd = (try TestBox.find(stbl, "stsd")).body;
-    // Version and flags, entry count, then avc3: 78 bytes of sample entry, then avcC.
+    // Version and flags, entry count, then avc3: 78 bytes of sample entry, then avcC and colr.
     var avc3_buf: [1]TestBox = undefined;
     const avc3 = try TestBox.children(stsd[8..], &avc3_buf);
     try std.testing.expectEqualStrings("avc3", &avc3[0].name);
-    var avcc_buf: [1]TestBox = undefined;
-    const avcc = (try TestBox.children(avc3[0].body[78..], &avcc_buf))[0];
+    var avc3_boxes_buf: [2]TestBox = undefined;
+    const avcc, const colr = (try TestBox.children(avc3[0].body[78..], &avc3_boxes_buf))[0..2].*;
     try std.testing.expectEqualStrings("avcC", &avcc.name);
     const expected_avcc = [_]u8{ 1, 0x64, 0x00, 0x28, 0xff, 0xe1, 0, test_sps.len } ++ test_sps ++ [_]u8{ 1, 0, test_pps.len } ++ test_pps ++ [_]u8{ 0xfd, 0xf8, 0xf8, 0 };
     try std.testing.expectEqualSlices(u8, &expected_avcc, avcc.body);
+    try std.testing.expectEqualStrings("colr", &colr.name);
+    try std.testing.expectEqualStrings("nclx\x00\x01\x00\x01\x00\x01\x00", colr.body);
     // mvex: mehd (version 1), then trex.
     var mvex_buf: [2]TestBox = undefined;
     const mvex = try TestBox.children((try TestBox.find(moov, "mvex")).body, &mvex_buf);
@@ -1286,7 +1309,7 @@ test writeInit {
     try std.testing.expectEqualStrings("mehd", bytes[layout.mehd_duration - 8 ..][0..4]);
     // A PPS longer than max_parameter_set isn't one.
     const long_pps: [max_parameter_set + 1]u8 = @splat(0x68);
-    try std.testing.expectError(error.BadStream, writeInit(&buf, .{ .width = 2, .height = 2, .sps = &test_sps, .pps = &long_pps }));
+    try std.testing.expectError(error.BadStream, writeInit(&buf, .{ .width = 2, .height = 2, .color = .unknown, .sps = &test_sps, .pps = &long_pps }));
 }
 
 test writeTags {

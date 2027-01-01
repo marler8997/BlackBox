@@ -227,6 +227,8 @@ pub const TrackInfo = struct {
     device_name: []const u8,
     /// Video: the picture its file shows while the webcam is gone (journal.VideoTrackStart).
     novideo: []const u8 = &.{},
+    /// Video.
+    color: mp4.Color = .unknown,
 
     pub const Media = union(enum) {
         audio: Audio,
@@ -1138,6 +1140,7 @@ fn writeTrackStart(r: *Recording, tw: *AudioPoolSource) void {
             const start: journal.VideoTrackStart = .{
                 .codec = .h264,
                 .hardware = @intFromBool(v.path != .software),
+                .color = info.color,
                 .width = v.format.width,
                 .height = v.format.height,
                 .fps_num = v.format.fps_num,
@@ -3020,7 +3023,7 @@ fn findVideo(c: *Compressor, id: u32) ?*VideoOut {
 /// A video track's start is one the compressor takes (it wrote it).
 fn checkVideoTrackStart(c: *Compressor, id: u32, start: journal.VideoTrackStart) Corrupt!void {
     if (start.codec != .h264 or start.width == 0 or start.height == 0 or start.width > 1 << 14 or start.height > 1 << 14 or
-        start.fps_num == 0 or start.fps_den == 0)
+        start.fps_num == 0 or start.fps_den == 0 or std.enums.tagName(mp4.Color, start.color) == null)
         return c.corrupt(.{ .video_track_format = .{ .track = id } });
     if (start.device_name_len > max_device_name or start.file_name_len == 0 or start.file_name_len > max_file_name or
         start.encoder_name_len > max_encoder_name or start.novideo_len > max_novideo)
@@ -3059,6 +3062,7 @@ fn newVideo(c: *Compressor, id: u32, start: journal.VideoTrackStart) VideoOut {
         .muxer = .{
             .width = start.width,
             .height = start.height,
+            .color = start.color,
             .nominal_duration = @intCast(@min(std.math.maxInt(u32), @as(u64, mp4.timescale) * start.fps_den / start.fps_num)),
             .novideo = novideo,
             .seek_points = .{ .buf = gpa.alloc(mp4.SeekPoint, seek_points_len) catch @panic("out of memory") },
@@ -3836,7 +3840,7 @@ const Sim = struct {
             v.refused = 0;
             v.last_decode = 0;
             v.span = i;
-            var info: TrackInfo = .{ .media = .{ .video = .{ .format = .{ .width = 1920, .height = 1080, .fps_num = 30, .fps_den = 1 }, .bitrate = 6_000_000, .path = .gpu } }, .device_id = "", .device_name = "Cam", .novideo = &SimVideo.novideo };
+            var info: TrackInfo = .{ .media = .{ .video = .{ .format = .{ .width = 1920, .height = 1080, .fps_num = 30, .fps_den = 1 }, .bitrate = 6_000_000, .path = .gpu } }, .device_id = "", .device_name = "Cam", .novideo = &SimVideo.novideo, .color = .bt709 };
             const encoder_name = "Test Encoder";
             @memcpy(info.media.video.encoder_buf[0..encoder_name.len], encoder_name);
             info.media.video.encoder_len = encoder_name.len;
@@ -4455,6 +4459,7 @@ fn expectCamCarriedOn(gpa: std.mem.Allocator, dir: [:0]const u16, last_tick: u32
     var path: PathBuf = undefined;
     const bytes = readTestFile(gpa, joinPath(&path, dir, "Cam.mp4"));
     defer gpa.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "colrnclx") != null);
     const gap_start: u64 = @as(u64, v.spans[0][1]) * 100_000;
     const gap_end: u64 = @as(u64, v.spans[4][0] - SimVideo.video_every) * 100_000;
     var before = false;
@@ -4566,7 +4571,7 @@ test "a video fragment made again from fewer frames than its checkpoint had is c
     const gpa = std.testing.allocator;
     var c: Compressor = .{ .recording = undefined, .chunk = &.{}, .kernel = undefined };
     defer c.video_tracks.deinit(gpa);
-    const start: journal.VideoTrackStart = .{ .codec = .h264, .hardware = 1, .width = 640, .height = 480, .fps_num = 30, .fps_den = 1, .bitrate = 1, .device_name_len = 0, .file_name_len = 1, .encoder_name_len = 0, .novideo_len = 0 };
+    const start: journal.VideoTrackStart = .{ .codec = .h264, .hardware = 1, .color = .unknown, .width = 640, .height = 480, .fps_num = 30, .fps_den = 1, .bitrate = 1, .device_name_len = 0, .file_name_len = 1, .encoder_name_len = 0, .novideo_len = 0 };
     for (0..2) |_| try c.video_tracks.append(gpa, .{
         .id = 1,
         .start = start,
