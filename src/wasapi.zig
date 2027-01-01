@@ -442,7 +442,7 @@ pub const Capture = struct {
 
     /// Fails with a message for the user if `hr` failed: plain words for what we expect to
     /// happen, otherwise what failed and the code.
-    fn check(c: *Capture, hr: win32.HRESULT, comptime what: []const u8) error{Failed}!void {
+    fn check(c: *Capture, hr: win32.HRESULT, what: []const u8) error{Failed}!void {
         if (!hr.failed) return;
         const noun = c.endpoint.noun();
         return switch (hr) {
@@ -453,7 +453,7 @@ pub const Capture = struct {
             },
             win32.AUDCLNT_E_DEVICE_INVALIDATED => c.fail("The {s} was disconnected", .{noun}),
             win32.AUDCLNT_E_DEVICE_IN_USE => c.fail("Another app is using the {s} exclusively", .{noun}),
-            else => c.fail(what ++ " failed for the {s}, error 0x{X:0>8}", .{ noun, @as(u32, @bitCast(hr)) }),
+            else => c.fail("{s} failed for the {s}, error 0x{X:0>8}", .{ what, noun, @as(u32, @bitCast(hr)) }),
         };
     }
 };
@@ -474,7 +474,7 @@ fn run(c: *Capture) void {
     // audio threads: we must keep up with the device or audio is lost.
     var task_index: u32 = 0;
     const mmcss = win32.AvSetMmThreadCharacteristicsW(win32.L("Pro Audio"), &task_index) orelse {
-        c.fail("Couldn't give the microphone's thread audio priority (MMCSS error {d})", .{@intFromEnum(win32.GetLastError())}) catch {};
+        c.fail("Couldn't give the {s}'s thread audio priority (MMCSS error {d})", .{ c.endpoint.noun(), @intFromEnum(win32.GetLastError()) }) catch {};
         return;
     };
     defer if (0 == win32.AvRevertMmThreadCharacteristics(mmcss)) win32.panicWin32("AvRevertMmThreadCharacteristics", win32.GetLastError());
@@ -518,13 +518,7 @@ fn capture(c: *Capture) error{Failed}!void {
     try c.check(client.GetMixFormat(&format), "Getting the format");
     defer win32.CoTaskMemFree(format);
     const f = format.?;
-    const sample: SampleType = sampleType(f) orelse
-        return c.fail("Unsupported {s} format (tag {d}, {d} bits)", .{ c.endpoint.noun(), f.wFormatTag, f.wBitsPerSample });
-    // TODO: record devices with more than 8 channels. FLAC stores at most 8 per file; they can
-    // be supported by writing several files per track (channels 1-8, 9-16, ...), all fed by
-    // the track's one aligner so they stay in sync. See TODO.md.
-    if (f.nChannels > flac.max_channels)
-        return c.fail("Devices with more than {d} channels aren't supported yet (this one has {d})", .{ flac.max_channels, f.nChannels });
+    const sample = try checkFormat(c, f);
 
     const data_event = win32.CreateEventW(null, 0, 0, null) orelse win32.panicWin32("CreateEvent", win32.GetLastError());
     defer win32.closeHandle(data_event);
@@ -552,6 +546,36 @@ fn capture(c: *Capture) error{Failed}!void {
     c.input = .{ .sample = sample, .channels = @intCast(f.nChannels), .rate = f.nSamplesPerSec, .block_align = f.nBlockAlign };
     c.setStatus(.live);
     try readPackets(c, capture_client, data_event, start_qpc);
+}
+
+/// Fails if it can't be recorded.
+fn checkFormat(c: *Capture, f: *const win32.WAVEFORMATEX) error{Failed}!SampleType {
+    const sample = sampleType(f) orelse
+        return c.fail("Unsupported {s} format (tag {d}, {d} bits)", .{ c.endpoint.noun(), f.wFormatTag, f.wBitsPerSample });
+    // TODO: record devices with more than 8 channels. FLAC stores at most 8 per file; they can
+    // be supported by writing several files per track (channels 1-8, 9-16, ...), all fed by
+    // the track's one aligner so they stay in sync. See TODO.md.
+    if (f.nChannels > flac.max_channels)
+        return c.fail("Devices with more than {d} channels aren't supported yet (this one has {d})", .{ flac.max_channels, f.nChannels });
+    if (f.nSamplesPerSec > flac.max_sample_rate)
+        return c.fail("The {s} runs at {d} Hz, more than can be recorded ({d} Hz)", .{ c.endpoint.noun(), f.nSamplesPerSec, flac.max_sample_rate });
+    return sample;
+}
+
+test checkFormat {
+    const hwnd = win32.CreateWindowExW(.{}, win32.L("Message"), null, .{}, 0, 0, 0, 0, win32.HWND_MESSAGE, null, null, null) orelse
+        win32.panicWin32("CreateWindowEx(message-only)", win32.GetLastError());
+    defer if (0 == win32.DestroyWindow(hwnd)) win32.panicWin32("DestroyWindow", win32.GetLastError());
+    var c: Capture = .{ .id = 1, .endpoint = .output, .device_id = undefined, .hwnd = hwnd, .stop_event = undefined, .thread = undefined, .gpa = undefined };
+    var f = std.mem.zeroes(win32.WAVEFORMATEX);
+    f.wFormatTag = win32.WAVE_FORMAT_IEEE_FLOAT;
+    f.wBitsPerSample = 32;
+    f.nChannels = flac.max_channels;
+    f.nSamplesPerSec = flac.max_sample_rate;
+    try std.testing.expectEqual(SampleType.f32, try checkFormat(&c, &f));
+    f.nSamplesPerSec += 1;
+    try std.testing.expectError(error.Failed, checkFormat(&c, &f));
+    try std.testing.expectEqualStrings("The output runs at 1048576 Hz, more than can be recorded (1048575 Hz)", c.failure.slice());
 }
 
 /// From the started device to the meter and the recorder. Returns when stopped (stop_event), or

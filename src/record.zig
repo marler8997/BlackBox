@@ -2872,7 +2872,7 @@ fn checkTrackStart(c: *Compressor, id: u32, start: journal.TrackStart) Corrupt!v
         .i16 => 2,
         _ => return c.corrupt(trackFormat(id, start)),
     };
-    if (start.channels == 0 or start.channels > flac.max_channels or start.rate == 0 or start.rate >= 1 << 20 or start.block_align != size * start.channels)
+    if (start.channels == 0 or start.channels > flac.max_channels or start.rate == 0 or start.rate > flac.max_sample_rate or start.block_align != size * start.channels)
         return c.corrupt(trackFormat(id, start));
     if (start.device_name_len > max_device_name or start.file_name_len == 0 or start.file_name_len > max_file_name)
         return c.corrupt(.{ .track_names = .{ .track = id } });

@@ -395,8 +395,7 @@ fn capture(c: *Capture, p: *video.Problem) error{Failed}!void {
     @memcpy(live.encoder_buf[0..name.len], name);
     live.encoder_len = @intCast(name.len);
     if (encoder.hardware) {
-        // DXGI's description is 128 UTF-16 units: up to 3 bytes each.
-        var gpu_name: [3 * 128]u8 = undefined;
+        var gpu_name: [video.max_adapter_name]u8 = undefined;
         const g = bb.truncateUtf8(video.adapterName(encoder.adapter, &gpu_name), live.gpu_buf.len);
         @memcpy(live.gpu_buf[0..g.len], g);
         live.gpu_len = @intCast(g.len);
@@ -628,23 +627,23 @@ pub fn probe(w: *std.Io.Writer, p: *video.Problem) error{ WriteFailed, Failed }!
     try w.print("{d} webcam{s}\n", .{ devices.items.len, if (devices.items.len == 1) "" else "s" });
     for (devices.items, 0..) |activate, i| {
         var name_buf: [256]u8 = undefined;
-        try w.print("  {d}: {s}\n", .{ i, video.attrString(&activate.IMFAttributes, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name_buf) });
+        try w.print("  {d}: {s}\n", .{ i, try video.attrString(&activate.IMFAttributes, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name_buf, p, "Reading a webcam's name") });
         var link_buf: [512]u8 = undefined;
-        try w.print("     {s}\n", .{video.attrString(&activate.IMFAttributes, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &link_buf)});
-        try writeNativeTypes(w, activate);
+        try w.print("     {s}\n", .{try video.attrString(&activate.IMFAttributes, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &link_buf, p, "Reading a webcam's id")});
+        try writeNativeTypes(w, activate, p);
     }
 
-    var encoders: video.Activates = .enumH264Encoders();
+    var encoders: video.Activates = try .enumH264Encoders(p);
     defer encoders.deinit();
     try w.print("{d} H.264 encoder{s}, best first\n", .{ encoders.items.len, if (encoders.items.len == 1) "" else "s" });
     for (encoders.items, 0..) |activate, i| {
         const attrs = &activate.IMFAttributes;
         var name_buf: [256]u8 = undefined;
-        const name = video.attrString(attrs, &win32.MFT_FRIENDLY_NAME_Attribute, &name_buf);
+        const name = try video.attrString(attrs, &win32.MFT_FRIENDLY_NAME_Attribute, &name_buf, p, "Reading an encoder's name");
         var vendor_buf: [64]u8 = undefined;
         // Only hardware encoders have a vendor id.
         const vendor: ?[]const u8 = if (video.hasAttr(attrs, &win32.MFT_ENUM_HARDWARE_VENDOR_ID_Attribute))
-            video.attrString(attrs, &win32.MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, &vendor_buf)
+            try video.attrString(attrs, &win32.MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, &vendor_buf, p, "Reading an encoder's vendor")
         else
             null;
         var is_async: u32 = 0;
@@ -657,7 +656,7 @@ pub fn probe(w: *std.Io.Writer, p: *video.Problem) error{ WriteFailed, Failed }!
 }
 
 /// The formats a webcam delivers without converting, as its source reader lists them.
-fn writeNativeTypes(w: *std.Io.Writer, activate: *win32.IMFActivate) error{WriteFailed}!void {
+fn writeNativeTypes(w: *std.Io.Writer, activate: *win32.IMFActivate, p: *video.Problem) error{ WriteFailed, Failed }!void {
     var source: *win32.IMFMediaSource = undefined;
     {
         const hr = activate.ActivateObject(win32.IID_IMFMediaSource, @ptrCast(&source));
@@ -686,7 +685,7 @@ fn writeNativeTypes(w: *std.Io.Writer, activate: *win32.IMFActivate) error{Write
         if (hr == win32.MF_E_NO_MORE_TYPES) break;
         if (hr.failed) win32.panicHresult("IMFSourceReader.GetNativeMediaType", hr);
         defer _ = media_type.?.IUnknown.Release();
-        const format: video.VideoFormat = .of(&media_type.?.IMFAttributes);
+        const format: video.VideoFormat = try .of(&media_type.?.IMFAttributes, p);
         try w.print("     {f}\n", .{format});
     }
     if (index == 0) try w.writeAll("     no video formats\n");
@@ -780,7 +779,7 @@ pub const Camera = struct {
             if (hr == win32.MF_E_NO_MORE_TYPES) break;
             try checkCamera(p, hr, "Listing the webcam's formats");
             defer _ = media_type.?.IUnknown.Release();
-            const f: video.VideoFormat = .of(&media_type.?.IMFAttributes);
+            const f: video.VideoFormat = try .of(&media_type.?.IMFAttributes, p);
             if (!usable(f)) continue;
             if (best == null or better(f, best.?)) {
                 best = f;
@@ -826,7 +825,7 @@ pub const Camera = struct {
         var current: ?*win32.IMFMediaType = null;
         try checkCamera(p, handler.?.GetCurrentMediaType(&current), "Checking the webcam's format");
         defer _ = current.?.IUnknown.Release();
-        const got: video.VideoFormat = .of(&current.?.IMFAttributes);
+        const got: video.VideoFormat = try .of(&current.?.IMFAttributes, p);
         if (got.width != want.width or got.height != want.height or
             @as(u64, got.fps_num) * want.fps_den != @as(u64, want.fps_num) * got.fps_den or
             !std.mem.eql(u8, &got.subtype.Bytes, &want.subtype.Bytes))
@@ -1128,6 +1127,23 @@ test "format choice: smooth first, then bigger, faster, and cheaper to convert" 
     try std.testing.expect(!Camera.usable(video.VideoFormat{ .subtype = nv12, .width = 640, .height = 480, .fps_num = 0, .fps_den = 1 }));
     try std.testing.expect(!Camera.usable(video.VideoFormat{ .subtype = nv12, .width = 3840, .height = 2160, .fps_num = 30, .fps_den = 1 }));
     try std.testing.expect(Camera.usable(f720_30));
+}
+
+test "a format that doesn't say its frame rate isn't used" {
+    var attrs: ?*win32.IMFAttributes = null;
+    try std.testing.expect(!win32.MFCreateAttributes(&attrs, 2).failed);
+    defer _ = attrs.?.IUnknown.Release();
+    var p: video.Problem = undefined;
+    try std.testing.expectError(error.Failed, video.VideoFormat.of(attrs.?, &p));
+    try std.testing.expectFmt("Reading a webcam format's type failed, error 0xC00D36E6", "{f}", .{p});
+    try std.testing.expect(!attrs.?.SetGUID(&win32.MF_MT_SUBTYPE, &win32.MFVideoFormat_NV12).failed);
+    try std.testing.expect(!attrs.?.SetUINT64(&win32.MF_MT_FRAME_SIZE, 1280 << 32 | 720).failed);
+    const f: video.VideoFormat = try .of(attrs.?, &p);
+    try std.testing.expectEqual(1280, f.width);
+    try std.testing.expectEqual(720, f.height);
+    try std.testing.expect(!Camera.usable(f));
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("unknown", try video.attrString(attrs.?, &win32.MFT_FRIENDLY_NAME_Attribute, &buf, &p, ""));
 }
 
 const std = @import("std");

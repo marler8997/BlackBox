@@ -16,13 +16,14 @@ pub const Format = struct {
     bits: u8,
 
     fn check(f: Format) void {
-        if (f.sample_rate == 0 or f.sample_rate >= 1 << 20) std.debug.panic("FLAC can't store a {d} Hz sample rate", .{f.sample_rate});
+        if (f.sample_rate == 0 or f.sample_rate > max_sample_rate) std.debug.panic("FLAC can't store a {d} Hz sample rate", .{f.sample_rate});
         if (f.channels == 0 or f.channels > max_channels) std.debug.panic("FLAC can't store {d} channels, at most {d}", .{ f.channels, max_channels });
         if (f.bits < 4 or f.bits > 24) std.debug.panic("this FLAC encoder stores 4 to 24 bits per sample, not {d}", .{f.bits});
     }
 };
 
 pub const max_channels = 8;
+pub const max_sample_rate = (1 << 20) - 1;
 
 /// What the header records about a whole stream. Unknown (zero) until the stream ends;
 /// decoders handle that, so a stream that never finished still decodes.
@@ -57,10 +58,10 @@ pub const Tags = struct {
 
     /// Adds `KEY=value`, the value formatted. Panics if the area is full: callers keep their
     /// values bounded (see the tags in record.zig).
-    pub fn add(t: *Tags, comptime key: []const u8, comptime fmt: []const u8, args: anytype) void {
+    pub fn add(t: *Tags, key: []const u8, comptime fmt: []const u8, args: anytype) void {
         var w: std.Io.Writer = .fixed(t.buf[t.len..]);
         w.writeInt(u32, 0, .little) catch std.debug.panic("FLAC tags don't fit in {d} bytes", .{tags_area});
-        w.print(key ++ "=" ++ fmt, args) catch std.debug.panic("FLAC tags don't fit in {d} bytes", .{tags_area});
+        w.print("{s}=" ++ fmt, .{key} ++ args) catch std.debug.panic("FLAC tags don't fit in {d} bytes", .{tags_area});
         const n = w.buffered().len;
         std.mem.writeInt(u32, t.buf[t.len..][0..4], @intCast(n - 4), .little);
         t.len += n;

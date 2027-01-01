@@ -48,27 +48,31 @@ test KeyframeClock {
     try std.testing.expect(keyframes >= 4 and keyframes <= 5);
 }
 
+/// In UTF-8: up to 3 bytes for each UTF-16 unit.
+pub const max_adapter_name = 3 * @typeInfo(@FieldType(win32.DXGI_ADAPTER_DESC, "Description")).array.len;
+
 /// The name of the GPU `want` picks (see Gpu.init: the first adapter, the default, if none),
-/// into `buf`, or "unknown" if there's no such adapter.
-pub fn adapterName(want: ?Gpu.Adapter, buf: *[3 * 128]u8) []const u8 {
+/// into `buf`. It's only shown: if it can't be read, it's "unknown" and why.
+pub fn adapterName(want: ?Gpu.Adapter, buf: *[max_adapter_name]u8) []const u8 {
+    var p: Problem = undefined;
+    return readAdapterName(want, buf, &p) catch |err| switch (err) {
+        error.Failed => std.fmt.bufPrint(buf, "unknown ({f})", .{p}) catch unreachable,
+    };
+}
+
+fn readAdapterName(want: ?Gpu.Adapter, buf: *[max_adapter_name]u8, p: *Problem) error{Failed}![]const u8 {
     var factory: *win32.IDXGIFactory1 = undefined;
-    {
-        const hr = win32.CreateDXGIFactory1(win32.IID_IDXGIFactory1, @ptrCast(&factory));
-        if (hr.failed) win32.panicHresult("CreateDXGIFactory1", hr);
-    }
+    try check(p, win32.CreateDXGIFactory1(win32.IID_IDXGIFactory1, @ptrCast(&factory)), "Listing the GPUs");
     defer _ = factory.IUnknown.Release();
     var i: u32 = 0;
     while (true) : (i += 1) {
         var a: *win32.IDXGIAdapter1 = undefined;
         const hr = factory.EnumAdapters1(i, &a);
         if (hr == win32.DXGI_ERROR_NOT_FOUND) return "unknown";
-        if (hr.failed) win32.panicHresult("IDXGIFactory1.EnumAdapters1", hr);
+        try check(p, hr, "Listing the GPUs");
         defer _ = a.IUnknown.Release();
         var desc: win32.DXGI_ADAPTER_DESC = undefined;
-        {
-            const desc_hr = a.IDXGIAdapter.GetDesc(&desc);
-            if (desc_hr.failed) win32.panicHresult("IDXGIAdapter.GetDesc", desc_hr);
-        }
+        try check(p, a.IDXGIAdapter.GetDesc(&desc), "Listing the GPUs");
         const match = if (want) |w| switch (w) {
             .luid => |l| desc.AdapterLuid.LowPart == l.LowPart and desc.AdapterLuid.HighPart == l.HighPart,
             .vendor => |v| desc.VendorId == v,
@@ -262,14 +266,12 @@ pub const VideoFormat = struct {
     fps_num: u32,
     fps_den: u32,
 
-    pub fn of(attrs: *win32.IMFAttributes) VideoFormat {
+    /// A size or rate the type doesn't say is 0.
+    pub fn of(attrs: *win32.IMFAttributes, p: *Problem) error{Failed}!VideoFormat {
         var subtype: win32.Guid = undefined;
-        {
-            const hr = attrs.GetGUID(&win32.MF_MT_SUBTYPE, &subtype);
-            if (hr.failed) win32.panicHresult("IMFMediaType.GetGUID(MF_MT_SUBTYPE)", hr);
-        }
-        const size = attrU64(attrs, &win32.MF_MT_FRAME_SIZE, "MF_MT_FRAME_SIZE");
-        const rate = attrU64(attrs, &win32.MF_MT_FRAME_RATE, "MF_MT_FRAME_RATE");
+        try check(p, attrs.GetGUID(&win32.MF_MT_SUBTYPE, &subtype), "Reading a webcam format's type");
+        const size = try attrU64(attrs, &win32.MF_MT_FRAME_SIZE, p, "Reading a webcam format's size");
+        const rate = try attrU64(attrs, &win32.MF_MT_FRAME_RATE, p, "Reading a webcam format's frame rate");
         return .{
             .subtype = subtype,
             .width = @intCast(size >> 32),
@@ -609,14 +611,14 @@ pub const Encoder = struct {
     /// vendor's GPU (E_INVALIDARG), so on a machine with an NVIDIA GPU too, the default
     /// adapter won't do. Microsoft's DX12 encoder says Microsoft's vendor (VEN_1414), which
     /// is the software adapter's (Basic Render Driver): it runs on the default adapter.
-    fn encoderAdapter(attrs: *win32.IMFAttributes) ?Gpu.Adapter {
+    fn encoderAdapter(attrs: *win32.IMFAttributes, p: *Problem) error{Failed}!?Gpu.Adapter {
         var l: win32.LUID = undefined;
         var size: u32 = 0;
         if (!attrs.GetBlob(&win32.MFT_ENUM_ADAPTER_LUID, @ptrCast(&l), @sizeOf(win32.LUID), &size).failed and size == @sizeOf(win32.LUID))
             return .{ .luid = l };
         if (!hasAttr(attrs, &win32.MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)) return null;
         var buf: [64]u8 = undefined;
-        const vendor = parseVendor(attrString(attrs, &win32.MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, &buf)) orelse return null;
+        const vendor = parseVendor(try attrString(attrs, &win32.MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, &buf, p, "Reading the encoder's vendor")) orelse return null;
         return if (vendor == microsoft_vendor) null else .{ .vendor = vendor };
     }
 
@@ -632,7 +634,7 @@ pub const Encoder = struct {
     /// The `index`th encoder MFTEnumEx lists (best first). Only the best is used for
     /// recording (create); the tests try the others too.
     fn createAt(index: usize, gpu: *?Gpu, p: *Problem) error{Failed}!Encoder {
-        var encoders: Activates = .enumH264Encoders();
+        var encoders: Activates = try .enumH264Encoders(p);
         defer encoders.deinit();
         if (encoders.items.len <= index) {
             p.* = .no_encoder;
@@ -641,8 +643,8 @@ pub const Encoder = struct {
         const activate = encoders.items[index];
         const activate_attrs = &activate.IMFAttributes;
         var e: Encoder = .{ .transform = undefined, .mode = .sync, .activate = activate, .codec = undefined, .hardware = hasAttr(activate_attrs, &win32.MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) };
-        e.name_len = attrString(activate_attrs, &win32.MFT_FRIENDLY_NAME_Attribute, &e.name_buf).len;
-        const adapter = encoderAdapter(activate_attrs);
+        e.name_len = (try attrString(activate_attrs, &win32.MFT_FRIENDLY_NAME_Attribute, &e.name_buf, p, "Reading the encoder's name")).len;
+        const adapter = try encoderAdapter(activate_attrs, p);
         e.adapter = adapter;
         try check(p, activate.ActivateObject(win32.IID_IMFTransform, @ptrCast(&e.transform)), "Starting the H.264 encoder");
         errdefer _ = e.transform.IUnknown.Release();
@@ -1083,19 +1085,18 @@ pub const Activates = struct {
     items: []*win32.IMFActivate,
 
     /// Hardware encoders first: MFT_ENUM_FLAG_SORTANDFILTER puts them ahead of software ones.
-    pub fn enumH264Encoders() Activates {
+    pub fn enumH264Encoders(p: *Problem) error{Failed}!Activates {
         const output: win32.MFT_REGISTER_TYPE_INFO = .{ .guidMajorType = win32.MFMediaType_Video, .guidSubtype = win32.MFVideoFormat_H264 };
         var array: ?[*]*win32.IMFActivate = null;
         var count: u32 = 0;
-        const hr = win32.MFTEnumEx(
+        try check(p, win32.MFTEnumEx(
             win32.MFT_CATEGORY_VIDEO_ENCODER,
             .{ .SYNCMFT = 1, .ASYNCMFT = 1, .HARDWARE = 1, .LOCALMFT = 1, .SORTANDFILTER = 1 },
             null,
             &output,
             @ptrCast(&array),
             &count,
-        );
-        if (hr.failed) win32.panicHresult("MFTEnumEx(H.264 encoders)", hr);
+        ), "Listing the H.264 encoders");
         return .{ .items = if (array) |a| a[0..count] else &.{} };
     }
 
@@ -1120,19 +1121,22 @@ pub fn hasAttr(attrs: *win32.IMFAttributes, key: *const win32.Guid) bool {
     return !attrs.GetStringLength(key, &len).failed;
 }
 
-fn attrU64(attrs: *win32.IMFAttributes, key: *const win32.Guid, comptime what: []const u8) u64 {
+/// 0 if it isn't set.
+fn attrU64(attrs: *win32.IMFAttributes, key: *const win32.Guid, p: *Problem, what: []const u8) error{Failed}!u64 {
     var value: u64 = 0;
     const hr = attrs.GetUINT64(key, &value);
-    if (hr.failed) win32.panicHresult("IMFAttributes.GetUINT64(" ++ what ++ ")", hr);
+    if (hr == win32.MF_E_ATTRIBUTENOTFOUND) return 0;
+    try check(p, hr, what);
     return value;
 }
 
-/// A string attribute as UTF-8 in `buf`, cut to fit.
-pub fn attrString(attrs: *win32.IMFAttributes, key: *const win32.Guid, buf: []u8) []const u8 {
+/// A string attribute as UTF-8 in `buf`, cut to fit, or "unknown" if it isn't set.
+pub fn attrString(attrs: *win32.IMFAttributes, key: *const win32.Guid, buf: []u8, p: *Problem, what: []const u8) error{Failed}![]const u8 {
     var wide: ?[*:0]u16 = null;
     var len: u32 = 0;
     const hr = attrs.GetAllocatedString(key, &wide, &len);
-    if (hr.failed) win32.panicHresult("IMFAttributes.GetAllocatedString", hr);
+    if (hr == win32.MF_E_ATTRIBUTENOTFOUND) return std.fmt.bufPrint(buf, "unknown", .{}) catch unreachable;
+    try check(p, hr, what);
     defer win32.CoTaskMemFree(wide);
     var out: usize = 0;
     var it = std.unicode.Wtf16LeIterator.init(wide.?[0..len]);
@@ -1216,7 +1220,9 @@ test "the encoders give back every frame they take, at its time, make keyframes 
     // Windows without Media Foundation (Server without its feature): nothing to test.
     if (win32.MFStartup(win32.MF_VERSION, win32.MFSTARTUP_FULL).failed) return error.SkipZigTest;
     defer mfShutdown();
-    var encoders: Activates = .enumH264Encoders();
+    var p: Problem = undefined;
+    errdefer std.debug.print("problem: {f}\n", .{p});
+    var encoders: Activates = try .enumH264Encoders(&p);
     const count = encoders.items.len;
     encoders.deinit();
     if (count == 0) return error.SkipZigTest;
@@ -1226,8 +1232,6 @@ test "the encoders give back every frame they take, at its time, make keyframes 
     // makes B-frames: its frames come out in another order than they go in.
     for (0..count) |index| {
         errdefer std.debug.print("encoder {d} of {d}\n", .{ index, count });
-        var p: Problem = undefined;
-        errdefer std.debug.print("problem: {f}\n", .{p});
         var gpu: ?Gpu = null;
         defer if (gpu) |*g| g.deinit();
         var e: Encoder = try .createAt(index, &gpu, &p);
@@ -1294,7 +1298,9 @@ test "a webcam's MP4 with B-frames plays back: every frame decodes, shown when i
     defer win32.CoUninitialize();
     if (win32.MFStartup(win32.MF_VERSION, win32.MFSTARTUP_FULL).failed) return error.SkipZigTest;
     defer mfShutdown();
-    var encoders: Activates = .enumH264Encoders();
+    var p: Problem = undefined;
+    errdefer std.debug.print("problem: {f}\n", .{p});
+    var encoders: Activates = try .enumH264Encoders(&p);
     const count = encoders.items.len;
     encoders.deinit();
     if (count == 0) return error.SkipZigTest;
@@ -1302,8 +1308,6 @@ test "a webcam's MP4 with B-frames plays back: every frame decodes, shown when i
     const f: VideoFormat = .{ .subtype = win32.MFVideoFormat_NV12, .width = 640, .height = 480, .fps_num = 30, .fps_den = 1 };
 
     // Windows' software encoder (listed last), which makes B-frames.
-    var p: Problem = undefined;
-    errdefer std.debug.print("problem: {f}\n", .{p});
     var gpu: ?Gpu = null;
     defer if (gpu) |*g| g.deinit();
     var e: Encoder = try .createAt(count - 1, &gpu, &p);
@@ -1393,14 +1397,14 @@ test "a webcam's file shows NO VIDEO, its encoder's, before its first frame, in 
     defer win32.CoUninitialize();
     if (win32.MFStartup(win32.MF_VERSION, win32.MFSTARTUP_FULL).failed) return error.SkipZigTest;
     defer mfShutdown();
-    var encoders: Activates = .enumH264Encoders();
+    var p: Problem = undefined;
+    errdefer std.debug.print("problem: {f}\n", .{p});
+    var encoders: Activates = try .enumH264Encoders(&p);
     const count = encoders.items.len;
     encoders.deinit();
     if (count == 0) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const f: VideoFormat = .{ .subtype = win32.MFVideoFormat_NV12, .width = 640, .height = 480, .fps_num = 30, .fps_den = 1 };
-    var p: Problem = undefined;
-    errdefer std.debug.print("problem: {f}\n", .{p});
 
     // The best encoder, as a webcam records with, and its NO VIDEO.
     var gpu: ?Gpu = null;
