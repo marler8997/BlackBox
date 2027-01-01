@@ -2,6 +2,859 @@
 
 const Size = struct { width: u32, height: u32 };
 
+/// A monitor that's on: what listing them gives. The rest takes more calls, so it's asked for.
+pub const Monitor = struct {
+    handle: win32.HMONITOR,
+    gpu: video.Gpu.Id,
+    /// Like "\\.\DISPLAY1".
+    gdi_name_buf: [32]u16,
+    id_buf: [128]u16,
+
+    /// Windows' id for it, which it keeps when it's unplugged and plugged back in.
+    pub fn id(m: *const Monitor) []const u16 {
+        return std.mem.sliceTo(&m.id_buf, 0);
+    }
+
+    fn gdiName(m: *const Monitor) []const u16 {
+        return std.mem.sliceTo(&m.gdi_name_buf, 0);
+    }
+
+    pub const Iterator = struct {
+        factory: *win32.IDXGIFactory1,
+        adapter: ?*win32.IDXGIAdapter1 = null,
+        adapter_index: u32 = 0,
+        output_index: u32 = 0,
+
+        const listing = "Listing the screens";
+
+        pub fn init(p: *Problem) error{Failed}!Iterator {
+            var factory: *win32.IDXGIFactory1 = undefined;
+            try check(p, win32.CreateDXGIFactory1(win32.IID_IDXGIFactory1, @ptrCast(&factory)), listing);
+            return .{ .factory = factory };
+        }
+
+        pub fn deinit(it: *Iterator) void {
+            if (it.adapter) |a| _ = a.IUnknown.Release();
+            _ = it.factory.IUnknown.Release();
+            it.* = undefined;
+        }
+
+        pub fn next(it: *Iterator, p: *Problem) error{Failed}!?Monitor {
+            while (true) {
+                const adapter = it.adapter orelse {
+                    var adapter: *win32.IDXGIAdapter1 = undefined;
+                    const hr = it.factory.EnumAdapters1(it.adapter_index, &adapter);
+                    if (hr == win32.DXGI_ERROR_NOT_FOUND) return null;
+                    try check(p, hr, listing);
+                    it.adapter = adapter;
+                    it.adapter_index += 1;
+                    it.output_index = 0;
+                    continue;
+                };
+                var output: *win32.IDXGIOutput = undefined;
+                const hr = adapter.IDXGIAdapter.EnumOutputs(it.output_index, &output);
+                if (hr == win32.DXGI_ERROR_NOT_FOUND) {
+                    _ = adapter.IUnknown.Release();
+                    it.adapter = null;
+                    continue;
+                }
+                try check(p, hr, listing);
+                defer _ = output.IUnknown.Release();
+                it.output_index += 1;
+                var desc: win32.DXGI_OUTPUT_DESC = undefined;
+                try check(p, output.GetDesc(&desc), listing);
+                if (desc.AttachedToDesktop == 0) continue;
+                var adapter_desc: win32.DXGI_ADAPTER_DESC = undefined;
+                try check(p, adapter.IDXGIAdapter.GetDesc(&adapter_desc), listing);
+                return .{
+                    .handle = desc.Monitor.?,
+                    .gpu = .{ .luid = adapter_desc.AdapterLuid, .vendor = adapter_desc.VendorId },
+                    .gdi_name_buf = desc.DeviceName,
+                    .id_buf = try readId(&desc.DeviceName, p),
+                };
+            }
+        }
+
+        /// The first monitor's that's on: an output has more when they're set to show the same.
+        fn readId(gdi_name: *const [32]u16, p: *Problem) error{Failed}![128]u16 {
+            var index: u32 = 0;
+            while (true) : (index += 1) {
+                var device: win32.DISPLAY_DEVICEW = undefined;
+                device.cb = @sizeOf(win32.DISPLAY_DEVICEW);
+                if (0 == win32.EnumDisplayDevicesW(@ptrCast(gdi_name), index, &device, win32.EDD_GET_DEVICE_INTERFACE_NAME)) {
+                    // It doesn't say why: there are no more.
+                    p.* = .{ .call = .{ .what = "Finding a screen's id", .hr = win32.DXGI_ERROR_NOT_FOUND } };
+                    return error.Failed;
+                }
+                if (device.StateFlags & win32.DISPLAY_DEVICE_ACTIVE != 0) return device.DeviceID;
+            }
+        }
+    };
+
+    fn find(want: []const u16, p: *Problem) error{Failed}!Monitor {
+        var it: Iterator = try .init(p);
+        defer it.deinit();
+        while (try it.next(p)) |m| if (std.mem.eql(u16, m.id(), want)) return m;
+        p.* = .screen_gone;
+        return error.Failed;
+    }
+
+    fn size(m: *const Monitor, p: *Problem) error{Failed}!Size {
+        var mode: win32.DEVMODEW = undefined;
+        mode.dmSize = @sizeOf(win32.DEVMODEW);
+        mode.dmDriverExtra = 0;
+        if (0 == win32.EnumDisplaySettingsW(@ptrCast(&m.gdi_name_buf), win32.ENUM_CURRENT_SETTINGS, &mode)) {
+            p.* = .screen_gone;
+            return error.Failed;
+        }
+        return .{ .width = mode.dmPelsWidth, .height = mode.dmPelsHeight };
+    }
+
+    pub const Details = struct {
+        /// From the monitor itself, may be empty.
+        name_buf: [64]u16,
+        /// Hertz: the fastest it goes, if its rate is dynamic.
+        refresh: win32.DISPLAYCONFIG_RATIONAL,
+
+        pub fn name(d: *const Details) []const u16 {
+            return std.mem.sliceTo(&d.name_buf, 0);
+        }
+    };
+
+    /// Allocates: Windows only gives these for every monitor at once. Nothing stays allocated.
+    pub fn details(m: *const Monitor, gpa: std.mem.Allocator, p: *Problem) error{Failed}!Details {
+        const reading = "Reading a screen's details";
+        var paths: []win32.DISPLAYCONFIG_PATH_INFO = &.{};
+        defer gpa.free(paths);
+        var modes: []win32.DISPLAYCONFIG_MODE_INFO = &.{};
+        defer gpa.free(modes);
+        var path_count: u32 = 0;
+        var flags: win32.QUERY_DISPLAY_CONFIG_FLAGS = .{ .ONLY_ACTIVE_PATHS = 1, .VIRTUAL_REFRESH_RATE_AWARE = 1 };
+        while (true) {
+            var mode_count: u32 = 0;
+            const sizes_err = win32.GetDisplayConfigBufferSizes(flags, &path_count, &mode_count);
+            if (sizes_err == .ERROR_INVALID_PARAMETER and flags.VIRTUAL_REFRESH_RATE_AWARE == 1) {
+                // Windows 10 doesn't know it, and has no dynamic refresh rates.
+                flags.VIRTUAL_REFRESH_RATE_AWARE = 0;
+                continue;
+            }
+            try checkWin32(p, sizes_err, reading);
+            paths = gpa.realloc(paths, path_count) catch @panic("out of memory");
+            modes = gpa.realloc(modes, mode_count) catch @panic("out of memory");
+            switch (win32.QueryDisplayConfig(flags, &path_count, paths.ptr, &mode_count, modes.ptr, null)) {
+                .ERROR_INSUFFICIENT_BUFFER => {}, // one was plugged in between the two calls
+                else => |err| {
+                    try checkWin32(p, err, reading);
+                    break;
+                },
+            }
+        }
+        for (paths[0..path_count]) |path| {
+            var target: win32.DISPLAYCONFIG_TARGET_DEVICE_NAME = undefined;
+            target.header = .{ .type = .GET_TARGET_NAME, .size = @sizeOf(@TypeOf(target)), .adapterId = path.targetInfo.adapterId, .id = path.targetInfo.id };
+            try checkWin32(p, @fromBackingInt(@as(u32, @bitCast(win32.DisplayConfigGetDeviceInfo(&target.header)))), reading);
+            if (!std.mem.eql(u16, std.mem.sliceTo(&target.monitorDevicePath, 0), m.id())) continue;
+            return .{
+                .name_buf = target.monitorFriendlyDeviceName,
+                .refresh = modes[path.targetInfo.Anonymous.modeInfoIdx].Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq,
+            };
+        }
+        p.* = .screen_gone;
+        return error.Failed;
+    }
+};
+
+/// Writes the monitors, and the GPU that drives each. For `blackbox screens`.
+pub fn probe(gpa: std.mem.Allocator, w: *std.Io.Writer, p: *Problem) error{ WriteFailed, Failed }!void {
+    var it: Monitor.Iterator = try .init(p);
+    defer it.deinit();
+    var count: u32 = 0;
+    while (try it.next(p)) |m| : (count += 1) {
+        const size = try m.size(p);
+        const details = try m.details(gpa, p);
+        try w.print("{f}: {f}, {d}x{d}", .{ std.unicode.fmtUtf16Le(m.gdiName()), std.unicode.fmtUtf16Le(details.name()), size.width, size.height });
+        // Some virtual monitors don't say.
+        if (details.refresh.Denominator != 0)
+            try w.print(", {d:.2} Hz", .{@as(f64, @floatFromInt(details.refresh.Numerator)) / @as(f64, @floatFromInt(details.refresh.Denominator))});
+        var gpu_buf: [video.max_adapter_name]u8 = undefined;
+        try w.print("\n  {f}\n  on {s}\n", .{ std.unicode.fmtUtf16Le(m.id()), video.adapterName(.{ .luid = m.gpu.luid }, &gpu_buf) });
+    }
+    if (count == 0) try w.writeAll("no screens\n");
+}
+
+fn checkWin32(p: *Problem, err: win32.WIN32_ERROR, what: []const u8) error{Failed}!void {
+    if (err == .NO_ERROR) return;
+    // HRESULT_FROM_WIN32
+    return check(p, .fromInt(0x80070000 | @backingInt(err)), what);
+}
+
+/// Captures a monitor for `c`, on its thread. Returns when stopped (stop_event), or fails.
+/// Pictures are only converted and encoded while there's a recorder, and the last is always kept:
+/// a recording may start long after the screen last changed.
+pub fn capture(c: *video.Capture, id: []const u16, p: *Problem) error{Failed}!void {
+    const monitor: Monitor = try .find(id, p);
+    const refresh = (try monitor.details(c.gpa, p)).refresh;
+    var maybe_gpu: ?video.Gpu = null;
+    defer if (maybe_gpu) |*g| g.deinit();
+    var encoder: video.Encoder = try .create(monitor.gpu, &maybe_gpu, p);
+    defer encoder.destroy();
+    const gpu = if (maybe_gpu) |*g| g else {
+        p.* = .no_gpu_encoder;
+        return error.Failed;
+    };
+    const interval: FrameInterval = .of(refresh);
+    var session: Session = try .start(c.gpa, gpu, monitor.handle, interval.least, p);
+    defer session.deinit();
+
+    const size: Size = .{ .width = std.mem.alignForward(u32, session.size.width, 2), .height = std.mem.alignForward(u32, session.size.height, 2) };
+    const format: video.VideoFormat = .{
+        .subtype = win32.MFVideoFormat_NV12,
+        .width = size.width,
+        .height = size.height,
+        .fps_num = interval.fps_num,
+        .fps_den = interval.fps_den,
+    };
+    encoder.start(format, p) catch {
+        switch (p.*) {
+            .call => |call| p.* = .{ .screen_encoder = .{ .width = size.width, .height = size.height, .call = call } },
+            else => {},
+        }
+        return error.Failed;
+    };
+    c.novideo = try video.makeNoVideo(c.gpa, monitor.gpu, format, p);
+    var frames: FrameMaker = try .init(gpu.device, size, p);
+    defer frames.deinit();
+    // A screen that changes little can have a frame a second: a keyframe (400 KB at 4K) at every
+    // other one would be most of the file.
+    var sink: video.RecorderSink = .{ .c = c, .keyframes = .{ .interval = 100_000_000 } };
+    try captureFrames(c, encoder.liveStatus(format, true), &session, &encoder, &frames, &sink, interval, p);
+}
+
+fn captureFrames(
+    c: *video.Capture,
+    live: bb.SourceStatus.VideoLive,
+    session: *Session,
+    encoder: *video.Encoder,
+    frames: *FrameMaker,
+    sink: *video.RecorderSink,
+    interval: FrameInterval,
+    p: *Problem,
+) error{Failed}!void {
+    const started = record.qpc100ns();
+    var picture: ?Session.Picture = null;
+    defer if (picture) |pic| pic.release();
+    var first_time: i64 = undefined;
+    var pace: Pace = .{ .interval = interval };
+    var recording = false;
+    defer if (recording) keepDisplayOn(false);
+    var ending = false;
+    const handles = [_]?win32.HANDLE{ c.stop_event, c.wake_event, session.callback.event };
+    while (true) {
+        if (session.callback.closed.load(.acquire)) {
+            p.* = .screen_gone;
+            return error.Failed;
+        }
+        if (try session.newestPicture(p)) |new| {
+            if (picture) |old| old.release() else {
+                first_time = new.time;
+                c.setState(.{ .live = live });
+            }
+            picture = new;
+            pace.changed = true;
+        }
+        const recorder = sink.recorderState();
+        if (recording != (recorder != .none)) {
+            recording = !recording;
+            keepDisplayOn(recording);
+            // What it still holds is the last recording's.
+            if (!recording) try encoder.drain(sink, p);
+        }
+        switch (recorder) {
+            .waiting => |start| if (picture != null) pace.restart(@max(@as(i64, @intCast(start)), first_time)),
+            .none, .recording => {},
+        }
+        var timeout: u32 = win32.INFINITE;
+        if (picture) |*pic| {
+            if (recording) {
+                try sink.checkEncoder(p);
+                const now: i64 = @intCast(record.qpc100ns());
+                if (pace.due(now, pic.time) or (ending and pace.dueAtEnd(now))) try encodePicture(pic, frames, &pace, encoder, sink, p);
+                timeout = pace.wait(@intCast(record.qpc100ns()));
+            }
+        } else {
+            const waited_ms = (record.qpc100ns() - started) / 10_000;
+            if (waited_ms >= first_picture_ms) {
+                p.* = .{ .screen_no_picture = first_picture_ms / 1000 };
+                return error.Failed;
+            }
+            timeout = @intCast(first_picture_ms - waited_ms);
+        }
+        if (ending) try sink.drainIfAsked(encoder, p);
+        ending = false;
+        switch (@backingInt(win32.WaitForMultipleObjects(handles.len, &handles, 0, timeout))) {
+            0 => return, // stop_event
+            1 => ending = c.drain_requested.load(.acquire), // wake_event
+            2, @backingInt(win32.WAIT_TIMEOUT) => {},
+            else => win32.panicWin32("WaitForMultipleObjects(screen)", win32.GetLastError()),
+        }
+    }
+}
+
+/// Windows gives a picture as soon as a capture starts, even of a screen that's still.
+const first_picture_ms = 10_000;
+
+fn encodePicture(picture: *const Session.Picture, frames: *FrameMaker, pace: *Pace, encoder: *video.Encoder, sink: *video.RecorderSink, p: *Problem) error{Failed}!void {
+    const time = pace.frameTime(@intCast(record.qpc100ns()), picture.time);
+    const taken = if (frames.make(picture)) |sample|
+        try sink.encode(encoder, .{ .sample = sample, .time = time }, @intCast(encoder.frame_duration), p)
+    else no_texture: {
+        sink.dropped();
+        break :no_texture false;
+    };
+    pace.encoded(time, taken);
+}
+
+/// While recording, the display doesn't turn off for want of input.
+fn keepDisplayOn(on: bool) void {
+    const state: win32.EXECUTION_STATE = .{ .DISPLAY_REQUIRED = @intFromBool(on), .CONTINUOUS = 1 };
+    if (@as(u32, @bitCast(win32.SetThreadExecutionState(state))) == 0) win32.panicWin32("SetThreadExecutionState", win32.GetLastError());
+}
+
+/// How often a monitor's pictures are recorded: every refresh, or every second, third... on a
+/// faster one, whichever is nearest 60 a second. A whole number of refreshes, so motion is even.
+const FrameInterval = struct {
+    fps_num: u32,
+    fps_den: u32,
+    /// Half a refresh less and more than it, as pictures don't come exactly on time. 100ns units.
+    least: i64,
+    most: i64,
+
+    fn of(refresh: win32.DISPLAYCONFIG_RATIONAL) FrameInterval {
+        // A monitor that doesn't say (some virtual ones).
+        if (refresh.Numerator == 0 or refresh.Denominator == 0) return of(.{ .Numerator = 60, .Denominator = 1 });
+        const num: u64 = refresh.Numerator;
+        const den: u64 = refresh.Denominator;
+        const refreshes = @max(1, (num + 30 * den) / (60 * den));
+        return .{
+            .fps_num = refresh.Numerator,
+            .fps_den = @intCast(den * refreshes),
+            .least = @intCast((2 * refreshes - 1) * den * 10_000_000 / (2 * num)),
+            .most = @intCast((2 * refreshes + 1) * den * 10_000_000 / (2 * num)),
+        };
+    }
+};
+
+test FrameInterval {
+    const Case = struct { refresh: [2]u32, fps: f64, least_ms: f64 };
+    for ([_]Case{
+        .{ .refresh = .{ 60, 1 }, .fps = 60, .least_ms = 8.33 },
+        .{ .refresh = .{ 60_000, 1001 }, .fps = 59.94, .least_ms = 8.34 },
+        .{ .refresh = .{ 30, 1 }, .fps = 30, .least_ms = 16.67 },
+        .{ .refresh = .{ 75, 1 }, .fps = 75, .least_ms = 6.67 },
+        .{ .refresh = .{ 120, 1 }, .fps = 60, .least_ms = 12.5 },
+        .{ .refresh = .{ 144, 1 }, .fps = 72, .least_ms = 10.42 },
+        .{ .refresh = .{ 165, 1 }, .fps = 55, .least_ms = 15.15 },
+        .{ .refresh = .{ 0, 0 }, .fps = 60, .least_ms = 8.33 },
+    }) |case| {
+        const got: FrameInterval = .of(.{ .Numerator = case.refresh[0], .Denominator = case.refresh[1] });
+        const fps = @as(f64, @floatFromInt(got.fps_num)) / @as(f64, @floatFromInt(got.fps_den));
+        try std.testing.expectApproxEqAbs(case.fps, fps, 0.01);
+        try std.testing.expectApproxEqAbs(case.least_ms, @as(f64, @floatFromInt(got.least)) / 10_000, 0.01);
+    }
+}
+
+/// When to encode the screen's picture while recording, and as of when. Windows only gives one
+/// when the screen changes, so the last is encoded again when it's been still for repeat_hns: a
+/// file whose frame lasts longer may not show it, and the encoder holds on to frames until it
+/// gets more. Times are QPC, 100ns units; a picture's can be a refresh or so ahead of now, as it's
+/// when the screen shows it.
+const Pace = struct {
+    interval: FrameInterval,
+    last: union(enum) {
+        /// The last frame's time.
+        frame: i64,
+        /// None yet in this recording: the first's will be this.
+        none: i64,
+    } = .{ .none = 0 },
+    /// The picture isn't the one last encoded, or the encoder didn't take it.
+    changed: bool = false,
+
+    const repeat_hns = 10_000_000;
+
+    /// For a recording of the screen from `start` on. Its first frame is as of then, not now: the
+    /// screen was there, and the file would show "NO VIDEO" up to it.
+    fn restart(pace: *Pace, start: i64) void {
+        pace.last = .{ .none = start };
+    }
+
+    fn due(pace: *const Pace, now: i64, picture_time: i64) bool {
+        const last = switch (pace.last) {
+            .frame => |time| time,
+            .none => return true,
+        };
+        // One that came too soon is only encoded if the next, the one that's due, doesn't come.
+        if (pace.changed) return picture_time - last >= pace.interval.least or now - last >= pace.interval.most;
+        return now - last >= repeat_hns;
+    }
+
+    /// Whether a recording that ends now needs another frame, to show the screen to its end.
+    fn dueAtEnd(pace: *const Pace, now: i64) bool {
+        return switch (pace.last) {
+            .frame => |last| pace.changed or last < now,
+            .none => true,
+        };
+    }
+
+    /// Always after the last frame's.
+    fn frameTime(pace: *const Pace, now: i64, picture_time: i64) i64 {
+        const last = switch (pace.last) {
+            .frame => |time| time,
+            .none => |start| return start,
+        };
+        return @max(last + 1, if (pace.changed) picture_time else now);
+    }
+
+    /// Not taken, a picture is tried again after the interval, whether or not it's new.
+    fn encoded(pace: *Pace, time: i64, taken: bool) void {
+        pace.last = .{ .frame = time };
+        pace.changed = !taken;
+    }
+
+    /// Milliseconds until it's due, if no new picture comes.
+    fn wait(pace: *const Pace, now: i64) u32 {
+        const at = pace.last.frame + if (pace.changed) pace.interval.most else repeat_hns;
+        return @intCast(@divTrunc(@max(0, at - now) + 9_999, 10_000));
+    }
+};
+
+test Pace {
+    const ms = 10_000;
+    const interval: FrameInterval = .of(.{ .Numerator = 165, .Denominator = 1 });
+    var pace: Pace = undefined;
+    const start = 1000 * ms;
+    var shown: i64 = undefined;
+    // A 165 Hz monitor that changes at every refresh, its pictures on time or ahead: every third.
+    for ([_]i64{ 0, 10 * ms }) |ahead| {
+        pace = .{ .interval = interval };
+        pace.restart(start);
+        var times: [17]i64 = undefined;
+        var count: usize = 0;
+        for (0..50) |i| {
+            const before = shown;
+            shown = start + @divTrunc(@as(i64, @intCast(i)) * 10_000_000, 165);
+            const now = shown - ahead;
+            // Just before it comes, the last still waits for it.
+            if (i > 0) try std.testing.expect(!pace.due(now - 1, before));
+            pace.changed = true;
+            if (!pace.due(now, shown)) continue;
+            times[count] = pace.frameTime(now, shown);
+            pace.encoded(times[count], true);
+            count += 1;
+        }
+        try std.testing.expectEqual(17, count);
+        for (times[0..16], times[1..17]) |from, to| try std.testing.expectApproxEqAbs(18.18, @as(f64, @floatFromInt(to - from)) / ms, 0.01);
+    }
+
+    // Still from then on: the last change, which came too soon, is encoded anyway.
+    try std.testing.expect(pace.changed);
+    const last = pace.last.frame;
+    try std.testing.expect(!pace.due(last + 21 * ms, shown));
+    try std.testing.expectEqual(1, pace.wait(last + 21 * ms));
+    try std.testing.expect(pace.due(last + 22 * ms, shown));
+    try std.testing.expectEqual(shown, pace.frameTime(last + 22 * ms, shown));
+    pace.encoded(shown, true);
+
+    // Then it's repeated, as of when it is.
+    try std.testing.expect(!pace.due(shown + 999 * ms, shown));
+    try std.testing.expectEqual(1, pace.wait(shown + 999 * ms));
+    try std.testing.expect(pace.due(shown + 1000 * ms, shown));
+    const repeated = pace.frameTime(shown + 1000 * ms, shown);
+    try std.testing.expectEqual(shown + 1000 * ms, repeated);
+    pace.encoded(repeated, true);
+
+    // A change shown before that, but that came after, goes after it.
+    pace.changed = true;
+    try std.testing.expectEqual(repeated + 1, pace.frameTime(repeated + 1 * ms, repeated - 5 * ms));
+    // The encoder didn't take it: again after the interval, not after a second.
+    pace.encoded(repeated + 1, false);
+    try std.testing.expect(pace.due(repeated + 22 * ms, repeated - 5 * ms));
+
+    // Another recording, of a screen still since the last.
+    pace.encoded(repeated + 2, true);
+    pace.restart(repeated + 5000 * ms);
+    try std.testing.expect(pace.due(repeated + 5001 * ms, shown));
+    try std.testing.expectEqual(repeated + 5000 * ms, pace.frameTime(repeated + 5001 * ms, shown));
+    // Not taken, its first frame is tried again after the interval too, and is still as of its start.
+    const first = repeated + 5000 * ms;
+    pace.encoded(first, false);
+    try std.testing.expect(!pace.due(first + 21 * ms, shown));
+    try std.testing.expectEqual(1, pace.wait(first + 21 * ms));
+    try std.testing.expect(pace.due(first + 22 * ms, shown));
+    try std.testing.expectEqual(first + 1, pace.frameTime(first + 22 * ms, shown));
+    pace.encoded(first + 1, true);
+
+    // It ends with a frame as of then, unless the last frame already goes past it.
+    try std.testing.expect(pace.dueAtEnd(first + 1 * ms));
+    pace.encoded(first + 20 * ms, true);
+    try std.testing.expect(!pace.dueAtEnd(first + 10 * ms));
+    pace.changed = true;
+    try std.testing.expect(pace.dueAtEnd(first + 10 * ms));
+}
+
+const wgc = winrt.Windows.Graphics.Capture;
+const d3d_interop = winrt.Windows.Graphics.DirectX.Direct3D11;
+
+/// A monitor's capture by Windows.
+const Session = struct {
+    device: *win32.ID3D11Device,
+    pool: *wgc.IDirect3D11CaptureFramePool,
+    item: *wgc.IGraphicsCaptureItem,
+    session: *wgc.IGraphicsCaptureSession,
+    callback: *Callback,
+    size: Size,
+    /// Windows uses the same few textures again and again, so there's nothing to allocate for
+    /// each picture. Replaced oldest first if it ever gives others.
+    views: [texture_count]?View = @splat(null),
+    oldest_view: usize = 0,
+
+    const View = struct {
+        texture: *win32.ID3D11Texture2D,
+        view: *win32.ID3D11ShaderResourceView,
+
+        fn release(v: View) void {
+            _ = v.view.IUnknown.Release();
+            _ = v.texture.IUnknown.Release();
+        }
+    };
+
+    /// Textures for Windows to put pictures in: one we hold, one it's filling, and one more so it
+    /// needn't wait for us to let go of ours.
+    const texture_count = 3;
+
+    fn start(gpa: std.mem.Allocator, gpu: *const video.Gpu, monitor: win32.HMONITOR, least_interval: i64, p: *Problem) error{Failed}!Session {
+        const starting = "Starting the screen's capture";
+        var interop: *win32.IGraphicsCaptureItemInterop = undefined;
+        try activationFactory(wgc.GraphicsCaptureItem, win32.IID_IGraphicsCaptureItemInterop, @ptrCast(&interop), p);
+        defer _ = interop.IUnknown.Release();
+        var item: *wgc.IGraphicsCaptureItem = undefined;
+        try check(p, interop.CreateForMonitor(monitor, wgc.IGraphicsCaptureItem.IID, @ptrCast(&item)), starting);
+        errdefer _ = item.IUnknown.Release();
+        var size: winrt.Windows.Graphics.SizeInt32 = undefined;
+        try check(p, item.get_Size(&size), starting);
+
+        var dxgi_device: *win32.IDXGIDevice = undefined;
+        try check(p, gpu.device.IUnknown.QueryInterface(win32.IID_IDXGIDevice, @ptrCast(&dxgi_device)), starting);
+        defer _ = dxgi_device.IUnknown.Release();
+        var inspectable: *win32.IInspectable = undefined;
+        try check(p, win32.CreateDirect3D11DeviceFromDXGIDevice(dxgi_device, &inspectable), starting);
+        defer _ = inspectable.IUnknown.Release();
+        var device: *d3d_interop.IDirect3DDevice = undefined;
+        try check(p, inspectable.IUnknown.QueryInterface(d3d_interop.IDirect3DDevice.IID, @ptrCast(&device)), starting);
+        defer _ = device.IUnknown.Release();
+
+        var pools: *wgc.IDirect3D11CaptureFramePoolStatics2 = undefined;
+        try activationFactory(wgc.Direct3D11CaptureFramePool, wgc.IDirect3D11CaptureFramePoolStatics2.IID, @ptrCast(&pools), p);
+        defer _ = pools.IUnknown.Release();
+        var pool: ?*wgc.IDirect3D11CaptureFramePool = null;
+        try check(p, pools.CreateFreeThreaded(device, .B8G8R8A8UIntNormalized, texture_count, size, &pool), starting);
+        errdefer closeAndRelease(&pool.?.IUnknown);
+        var session: ?*wgc.IGraphicsCaptureSession = null;
+        try check(p, pool.?.CreateCaptureSession(item, &session), starting);
+        errdefer closeAndRelease(&session.?.IUnknown);
+
+        // Windows 11 has these two. Without the first it draws a yellow border around the screen.
+        if (try optional(wgc.IGraphicsCaptureSession3, &session.?.IUnknown, p)) |s| {
+            defer _ = s.IUnknown.Release();
+            try check(p, s.put_IsBorderRequired(false), "Turning off the capture's border");
+        }
+        if (try optional(wgc.IGraphicsCaptureSession5, &session.?.IUnknown, p)) |s| {
+            defer _ = s.IUnknown.Release();
+            try check(p, s.put_MinUpdateInterval(.{ .Duration = least_interval }), "Setting the capture's frame rate");
+        }
+
+        const callback = Callback.create(gpa);
+        errdefer callback.release();
+        // Its tokens are for removing it, but closing the capture does that.
+        var token: winrt.Windows.Foundation.EventRegistrationToken = undefined;
+        try check(p, item.add_Closed(&callback.on_closed, &token), starting);
+        try check(p, pool.?.add_FrameArrived(&callback.on_frame, &token), starting);
+        try check(p, session.?.StartCapture(), starting);
+        return .{
+            .device = gpu.device,
+            .pool = pool.?,
+            .item = item,
+            .session = session.?,
+            .callback = callback,
+            .size = .{ .width = @intCast(size.Width), .height = @intCast(size.Height) },
+        };
+    }
+
+    fn deinit(s: *Session) void {
+        for (s.views) |view| if (view) |v| v.release();
+        closeAndRelease(&s.session.IUnknown);
+        closeAndRelease(&s.pool.IUnknown);
+        _ = s.item.IUnknown.Release();
+        s.callback.release();
+        s.* = undefined;
+    }
+
+    /// What the screen shows. Release it when there's a newer one: until then, Windows doesn't
+    /// draw on it.
+    const Picture = struct {
+        frame: *wgc.IDirect3D11CaptureFrame,
+        /// The session's.
+        view: *win32.ID3D11ShaderResourceView,
+        size: Size,
+        /// When the screen shows it: QPC, 100ns units.
+        time: i64,
+
+        fn release(pic: Picture) void {
+            _ = pic.frame.IUnknown.Release();
+        }
+    };
+
+    /// The newest picture since the last call, if there is one.
+    fn newestPicture(s: *Session, p: *Problem) error{Failed}!?Picture {
+        const reading = "Reading the screen's picture";
+        var newest: ?*wgc.IDirect3D11CaptureFrame = null;
+        errdefer if (newest) |f| {
+            _ = f.IUnknown.Release();
+        };
+        while (true) {
+            var next: ?*wgc.IDirect3D11CaptureFrame = null;
+            try check(p, s.pool.TryGetNextFrame(&next), reading);
+            if (next == null) break;
+            if (newest) |f| _ = f.IUnknown.Release();
+            newest = next;
+        }
+        const frame = newest orelse return null;
+        var time: winrt.Windows.Foundation.TimeSpan = undefined;
+        try check(p, frame.get_SystemRelativeTime(&time), reading);
+        var size: winrt.Windows.Graphics.SizeInt32 = undefined;
+        try check(p, frame.get_ContentSize(&size), reading);
+        if (size.Width != s.size.width or size.Height != s.size.height) {
+            p.* = .screen_resized;
+            return error.Failed;
+        }
+        var surface: ?*d3d_interop.IDirect3DSurface = null;
+        try check(p, frame.get_Surface(&surface), reading);
+        defer _ = surface.?.IUnknown.Release();
+        var access: *win32.IDirect3DDxgiInterfaceAccess = undefined;
+        try check(p, surface.?.IUnknown.QueryInterface(win32.IID_IDirect3DDxgiInterfaceAccess, @ptrCast(&access)), reading);
+        defer _ = access.IUnknown.Release();
+        var texture: *win32.ID3D11Texture2D = undefined;
+        try check(p, access.GetInterface(win32.IID_ID3D11Texture2D, @ptrCast(&texture)), reading);
+        defer _ = texture.IUnknown.Release();
+        return .{ .frame = frame, .view = try s.viewOf(texture, p), .size = s.size, .time = time.Duration };
+    }
+
+    fn viewOf(s: *Session, texture: *win32.ID3D11Texture2D, p: *Problem) error{Failed}!*win32.ID3D11ShaderResourceView {
+        for (s.views) |view| if (view) |v| if (v.texture == texture) return v.view;
+        var view: *win32.ID3D11ShaderResourceView = undefined;
+        try check(p, s.device.CreateShaderResourceView(&texture.ID3D11Resource, null, &view), "Reading the screen's picture");
+        _ = texture.IUnknown.AddRef();
+        const slot = &s.views[s.oldest_view];
+        if (slot.*) |old| old.release();
+        slot.* = .{ .texture = texture, .view = view };
+        s.oldest_view = (s.oldest_view + 1) % s.views.len;
+        return view;
+    }
+
+    /// An interface older versions of Windows don't have.
+    fn optional(comptime Interface: type, object: *const win32.IUnknown, p: *Problem) error{Failed}!?*Interface {
+        var interface: *Interface = undefined;
+        const hr = object.QueryInterface(Interface.IID, @ptrCast(&interface));
+        if (hr == win32.E_NOINTERFACE) return null;
+        try check(p, hr, "Setting up the screen's capture");
+        return interface;
+    }
+
+    fn closeAndRelease(object: *const win32.IUnknown) void {
+        defer _ = object.Release();
+        var closable: *winrt.Windows.Foundation.IClosable = undefined;
+        {
+            const hr = object.QueryInterface(winrt.Windows.Foundation.IClosable.IID, @ptrCast(&closable));
+            if (hr.failed) win32.panicHresult("QueryInterface(IClosable)", hr);
+        }
+        defer _ = closable.IUnknown.Release();
+        const hr = closable.Close();
+        if (hr.failed) win32.panicHresult("Closing a screen's capture", hr);
+    }
+};
+
+fn activationFactory(comptime Class: type, iid: *const win32.Guid, out: **anyopaque, p: *Problem) error{Failed}!void {
+    const loading = "Loading Windows' screen capture";
+    const name = win32.L(Class.winrt_name);
+    var header: win32.HSTRING_HEADER = undefined;
+    var string: ?win32.HSTRING = null;
+    try check(p, win32.WindowsCreateStringReference(name, name.len, &header, &string), loading);
+    try check(p, win32.RoGetActivationFactory(string, iid, out), loading);
+}
+
+/// Windows calls it, on its own threads, when there's a new picture and when the monitor goes.
+/// Reference counted, as it may still be calling when the capture has been closed.
+const Callback = struct {
+    on_frame: FrameHandler = .{ .vtable = &frame_vtable },
+    on_closed: ClosedHandler = .{ .vtable = &closed_vtable },
+    refs: std.atomic.Value(u32) = .init(1),
+    gpa: std.mem.Allocator,
+    /// Set for either (auto-reset).
+    event: win32.HANDLE,
+    closed: std.atomic.Value(bool) = .init(false),
+
+    const TypedEventHandler = winrt.Windows.Foundation.TypedEventHandler;
+    const FrameHandler = TypedEventHandler(wgc.Direct3D11CaptureFramePool, win32.IInspectable);
+    const ClosedHandler = TypedEventHandler(wgc.GraphicsCaptureItem, win32.IInspectable);
+
+    const frame_vtable: FrameHandler.VTable = .{ .base = Unknown("on_frame").vtable, .Invoke = frameArrived };
+    const closed_vtable: ClosedHandler.VTable = .{ .base = Unknown("on_closed").vtable, .Invoke = itemClosed };
+
+    fn create(gpa: std.mem.Allocator) *Callback {
+        const cb = gpa.create(Callback) catch @panic("out of memory");
+        cb.* = .{ .gpa = gpa, .event = video.createEvent(false) };
+        return cb;
+    }
+
+    fn release(cb: *Callback) void {
+        if (cb.refs.fetchSub(1, .acq_rel) != 1) return;
+        win32.closeHandle(cb.event);
+        cb.gpa.destroy(cb);
+    }
+
+    fn frameArrived(self: *const FrameHandler, _: winrt.runtime.Abi(wgc.Direct3D11CaptureFramePool), _: ?*win32.IInspectable) callconv(.winapi) win32.HRESULT {
+        const cb: *Callback = @constCast(@fieldParentPtr("on_frame", self));
+        if (0 == win32.SetEvent(cb.event)) win32.panicWin32("SetEvent(screen picture)", win32.GetLastError());
+        return win32.S_OK;
+    }
+
+    fn itemClosed(self: *const ClosedHandler, _: winrt.runtime.Abi(wgc.GraphicsCaptureItem), _: ?*win32.IInspectable) callconv(.winapi) win32.HRESULT {
+        const cb: *Callback = @constCast(@fieldParentPtr("on_closed", self));
+        cb.closed.store(true, .release);
+        if (0 == win32.SetEvent(cb.event)) win32.panicWin32("SetEvent(screen closed)", win32.GetLastError());
+        return win32.S_OK;
+    }
+
+    /// IUnknown for the handler that's `field`.
+    fn Unknown(comptime field: []const u8) type {
+        return struct {
+            const Handler = @FieldType(Callback, field);
+            const vtable: win32.IUnknown.VTable = .{ .QueryInterface = queryInterface, .AddRef = addRef, .Release = releaseCom };
+
+            fn of(self: *const win32.IUnknown) *Callback {
+                const handler: *const Handler = @ptrCast(self);
+                return @constCast(@as(*const Callback, @alignCast(@fieldParentPtr(field, handler))));
+            }
+
+            fn queryInterface(self: *const win32.IUnknown, riid: *const win32.Guid, out: **anyopaque) callconv(.winapi) win32.HRESULT {
+                // Agile: any thread may call it, so Windows needn't marshal its calls.
+                for ([_]*const win32.Guid{ win32.IID_IUnknown, win32.IID_IAgileObject, Handler.IID }) |iid| {
+                    if (!std.mem.eql(u8, &riid.Bytes, &iid.Bytes)) continue;
+                    _ = of(self).refs.fetchAdd(1, .monotonic);
+                    out.* = @ptrCast(@constCast(self));
+                    return win32.S_OK;
+                }
+                // COM's rule: no interface, null.
+                @as(*?*anyopaque, @ptrCast(out)).* = null;
+                return win32.E_NOINTERFACE;
+            }
+
+            fn addRef(self: *const win32.IUnknown) callconv(.winapi) u32 {
+                return of(self).refs.fetchAdd(1, .monotonic) + 1;
+            }
+
+            fn releaseCom(self: *const win32.IUnknown) callconv(.winapi) u32 {
+                const cb = of(self);
+                const left = cb.refs.load(.monotonic) - 1;
+                cb.release();
+                return left;
+            }
+        };
+    }
+};
+
+/// Makes the encoder's frames of pictures.
+const FrameMaker = struct {
+    converter: Converter,
+    context: *win32.ID3D11DeviceContext,
+    /// The encoder uses the context from its own threads: this keeps it out between our calls.
+    lock: *win32.ID3D11Multithread,
+    frames: [frame_count]Frame,
+
+    /// Encoders hold up to 6 (Microsoft's DX12 one).
+    const frame_count = 8;
+
+    const Frame = struct {
+        texture: Nv12Texture,
+        sample: *win32.IMFSample,
+
+        fn init(device: *win32.ID3D11Device, size: Size, p: *Problem) error{Failed}!Frame {
+            const making = "Making a frame for the encoder";
+            var texture: Nv12Texture = try .init(device, size, p);
+            errdefer texture.deinit();
+            var buffer: ?*win32.IMFMediaBuffer = null;
+            try check(p, win32.MFCreateDXGISurfaceBuffer(win32.IID_ID3D11Texture2D, &texture.texture.IUnknown, 0, 0, &buffer), making);
+            defer _ = buffer.?.IUnknown.Release();
+            var len: u32 = 0;
+            try check(p, buffer.?.GetMaxLength(&len), making);
+            try check(p, buffer.?.SetCurrentLength(len), making);
+            var sample: ?*win32.IMFSample = null;
+            try check(p, win32.MFCreateSample(&sample), making);
+            errdefer _ = sample.?.IUnknown.Release();
+            try check(p, sample.?.AddBuffer(buffer), making);
+            return .{ .texture = texture, .sample = sample.? };
+        }
+
+        fn deinit(f: *Frame) void {
+            _ = f.sample.IUnknown.Release();
+            f.texture.deinit();
+        }
+
+        /// The encoder keeps a reference for as long as it reads the frame.
+        fn isFree(f: *const Frame) bool {
+            _ = f.sample.IUnknown.AddRef();
+            return f.sample.IUnknown.Release() == 1;
+        }
+    };
+
+    fn init(device: *win32.ID3D11Device, size: Size, p: *Problem) error{Failed}!FrameMaker {
+        var converter: Converter = try .init(device, p);
+        errdefer converter.deinit();
+        var immediate: ?*win32.ID3D11DeviceContext = null;
+        device.GetImmediateContext(&immediate);
+        const context = immediate.?;
+        errdefer _ = context.IUnknown.Release();
+        var lock: *win32.ID3D11Multithread = undefined;
+        try check(p, context.IUnknown.QueryInterface(win32.IID_ID3D11Multithread, @ptrCast(&lock)), "Opening the GPU");
+        errdefer _ = lock.IUnknown.Release();
+        var frames: [frame_count]Frame = undefined;
+        var made: usize = 0;
+        errdefer for (frames[0..made]) |*f| f.deinit();
+        while (made < frame_count) : (made += 1) frames[made] = try .init(device, size, p);
+        return .{ .converter = converter, .context = context, .lock = lock, .frames = frames };
+    }
+
+    fn deinit(m: *FrameMaker) void {
+        for (&m.frames) |*f| f.deinit();
+        _ = m.lock.IUnknown.Release();
+        _ = m.context.IUnknown.Release();
+        m.converter.deinit();
+        m.* = undefined;
+    }
+
+    /// Null if the encoder has them all.
+    fn make(m: *FrameMaker, picture: *const Session.Picture) ?*win32.IMFSample {
+        const frame = for (&m.frames) |*f| {
+            if (f.isFree()) break f;
+        } else return null;
+        m.lock.Enter();
+        defer m.lock.Leave();
+        m.converter.convert(m.context, picture.view, picture.size, &frame.texture);
+        // Starts the GPU on it now, not when something else fills its queue.
+        m.context.Flush();
+        return frame.sample;
+    }
+};
+
 /// An NV12 picture on the GPU, for an encoder. Its size is even.
 const Nv12Texture = struct {
     texture: *win32.ID3D11Texture2D,
@@ -341,24 +1194,92 @@ const TestPicture = struct {
     }
 };
 
+test "a screen is recorded, even a still one, and its capture stops at once" {
+    const gpa = std.testing.allocator;
+    var p: Problem = undefined;
+    // None: no desktop to capture, as when run by a service.
+    const monitor = (firstTestMonitor(&p) catch |err| {
+        std.debug.print("{f}\n", .{p});
+        return err;
+    }) orelse return error.SkipZigTest;
+    const hwnd = win32.CreateWindowExW(.{}, win32.L("Message"), null, .{}, 0, 0, 0, 0, win32.HWND_MESSAGE, null, null, null) orelse
+        win32.panicWin32("CreateWindowEx(message-only)", win32.GetLastError());
+    defer if (0 == win32.DestroyWindow(hwnd)) win32.panicWin32("DestroyWindow", win32.GetLastError());
+
+    const c = video.Capture.create(gpa, 1, .{ .screen = gpa.dupeSentinel(u16, monitor.id(), 0) catch @panic("out of memory") }, hwnd);
+    var destroyed = false;
+    defer if (!destroyed) c.destroy(gpa);
+    while (!c.isLive()) {
+        if (c.hasExited()) {
+            c.state_lock.lock();
+            defer c.state_lock.unlock();
+            std.debug.print("{s}\n", .{c.state.failed.message.slice()});
+            // No GPU to encode with, as on a CI machine.
+            if (c.state.failed.unavailable) return error.SkipZigTest;
+            return error.TestUnexpectedResult;
+        }
+        win32.Sleep(5);
+    }
+    try std.testing.expectEqual(0, c.counts.encoded.load(.monotonic));
+
+    var root_buf: record.PathBuf = undefined;
+    const root = record.testTempDir(&root_buf);
+    defer record.removeTestDir(root);
+    record.global_gpa = gpa;
+    const r = record.Recording.create(hwnd, root).ok;
+    const track = r.addTrack(1, .{
+        .media = .{ .video = c.trackVideo().? },
+        .device_id = "screen",
+        .device_name = "Screen",
+        .novideo = c.noVideo(),
+        .color = .bt709,
+        .video_source = .screen,
+    }).?;
+    c.attachRecorder(track, r.start_qpc);
+    win32.Sleep(1200);
+    c.requestDrain();
+    const deadline = video.Capture.drainDeadline();
+    while (!c.drainDone()) {
+        try std.testing.expect(record.qpc100ns() < deadline);
+        win32.Sleep(1);
+    }
+    c.waitDrained(deadline);
+    c.detachRecorder().?.close(.recording_end);
+    try record.finishTestRecording(r, hwnd);
+    // At its start, a second later and at its end.
+    try std.testing.expect(c.counts.encoded.load(.monotonic) >= 3);
+
+    const start = record.qpc100ns();
+    destroyed = true;
+    c.destroy(gpa);
+    const ms = (record.qpc100ns() - start) / 10_000;
+    errdefer std.debug.print("stopping took {d} ms\n", .{ms});
+    try std.testing.expect(ms < 1000);
+}
+
+fn firstTestMonitor(p: *Problem) error{Failed}!?Monitor {
+    var it: Monitor.Iterator = try .init(p);
+    defer it.deinit();
+    return it.next(p);
+}
+
 test "Windows says whether it can capture screens" {
-    const capture = winrt.Windows.Graphics.Capture;
     {
         const hr = win32.RoInitialize(.MULTITHREADED);
         if (hr.failed) win32.panicHresult("RoInitialize", hr);
     }
     defer win32.RoUninitialize();
 
-    const class_name = win32.L(capture.GraphicsCaptureSession.winrt_name);
+    const class_name = win32.L(wgc.GraphicsCaptureSession.winrt_name);
     var header: win32.HSTRING_HEADER = undefined;
     var class: ?win32.HSTRING = null;
     {
         const hr = win32.WindowsCreateStringReference(class_name, class_name.len, &header, &class);
         if (hr.failed) win32.panicHresult("WindowsCreateStringReference", hr);
     }
-    var statics: *capture.IGraphicsCaptureSessionStatics = undefined;
+    var statics: *wgc.IGraphicsCaptureSessionStatics = undefined;
     {
-        const hr = win32.RoGetActivationFactory(class, capture.IGraphicsCaptureSessionStatics.IID, @ptrCast(&statics));
+        const hr = win32.RoGetActivationFactory(class, wgc.IGraphicsCaptureSessionStatics.IID, @ptrCast(&statics));
         if (hr.failed) win32.panicHresult("RoGetActivationFactory", hr);
     }
     defer _ = statics.IUnknown.Release();
@@ -373,3 +1294,5 @@ const winrt = @import("winrt");
 const video = @import("video.zig");
 const Problem = video.Problem;
 const check = video.check;
+const bb = @import("bb.zig");
+const record = @import("record.zig");

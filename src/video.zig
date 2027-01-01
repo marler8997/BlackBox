@@ -10,6 +10,7 @@ const keyframe_hns = 20_000_000;
 /// keyframe_hns of capture time, and not again until that long after asking (an encoder
 /// that looks ahead gives it some frames later).
 pub const KeyframeClock = struct {
+    interval: i64 = keyframe_hns,
     /// When the last keyframe out, and the last asked for, were captured (100ns units).
     last_out: ?i64 = null,
     last_asked: ?i64 = null,
@@ -17,8 +18,8 @@ pub const KeyframeClock = struct {
     /// Whether to ask for a keyframe at a frame captured at `time`: if so, it's taken as asked.
     pub fn due(k: *KeyframeClock, time: i64) bool {
         const out = k.last_out orelse return false;
-        if (time - out < keyframe_hns) return false;
-        if (k.last_asked) |asked| if (time - asked < keyframe_hns) return false;
+        if (time - out < k.interval) return false;
+        if (k.last_asked) |asked| if (time - asked < k.interval) return false;
         k.last_asked = time;
         return true;
     }
@@ -74,11 +75,15 @@ fn readAdapterName(want: ?Gpu.Adapter, buf: *[max_adapter_name]u8, p: *Problem) 
         var desc: win32.DXGI_ADAPTER_DESC = undefined;
         try check(p, a.IDXGIAdapter.GetDesc(&desc), "Listing the GPUs");
         const match = if (want) |w| switch (w) {
-            .luid => |l| desc.AdapterLuid.LowPart == l.LowPart and desc.AdapterLuid.HighPart == l.HighPart,
+            .luid => |l| sameLuid(desc.AdapterLuid, l),
             .vendor => |v| desc.VendorId == v,
         } else true;
         if (match) return buf[0..std.unicode.wtf16LeToWtf8(buf, std.mem.sliceTo(&desc.Description, 0))];
     }
+}
+
+fn sameLuid(a: win32.LUID, b: win32.LUID) bool {
+    return a.LowPart == b.LowPart and a.HighPart == b.HighPart;
 }
 
 /// How long makeNoVideo waits for an async encoder to take a frame.
@@ -113,10 +118,10 @@ const WaitableMsTimer = struct {
 /// made: it gives black). The picture at the webcam's frame rate (see noVideoTiming), the first
 /// a keyframe: the muxer repeats the run to fill a gap, so it plays as ordinary video. Made
 /// once, when the webcam starts. Allocated.
-pub fn makeNoVideo(gpa: std.mem.Allocator, format: VideoFormat, p: *Problem) error{Failed}![]u8 {
+pub fn makeNoVideo(gpa: std.mem.Allocator, on: ?Gpu.Id, format: VideoFormat, p: *Problem) error{Failed}![]u8 {
     var gpu: ?Gpu = null;
     defer if (gpu) |*g| g.deinit();
-    var e: Encoder = try .create(&gpu, p);
+    var e: Encoder = try .create(on, &gpu, p);
     defer e.destroy();
     try e.start(format, p);
     const buffer = try nv12Buffer(format, p);
@@ -370,6 +375,15 @@ pub const Problem = union(enum) {
     mmcss: u32,
     /// No H.264 encoder (MFTEnumEx listed none).
     no_encoder,
+    /// The best encoder isn't a GPU's, which screens need.
+    no_gpu_encoder,
+    /// The monitor isn't there, or not any more.
+    screen_gone,
+    screen_resized,
+    /// The encoder didn't start for a screen this size (most take up to 4096x4096).
+    screen_encoder: struct { width: u32, height: u32, call: Call },
+    /// Windows gave no picture of the screen for this many seconds after the capture started.
+    screen_no_picture: u32,
     /// The webcam has no format the encoders take, up to this size.
     no_format: struct { width: u32, height: u32 },
     /// The device runs at another format than the one chosen and set.
@@ -402,6 +416,11 @@ pub const Problem = union(enum) {
             },
             .mmcss => |err| try w.print("Couldn't give the capture thread capture priority (MMCSS error {d})", .{err}),
             .no_encoder => try w.writeAll("No H.264 encoder found"),
+            .no_gpu_encoder => try w.writeAll("Recording a screen needs a GPU with an H.264 encoder, and there's none"),
+            .screen_gone => try w.writeAll("The screen was disconnected"),
+            .screen_resized => try w.writeAll("The screen changed its resolution; remove it and add it again"),
+            .screen_encoder => |s| try w.print("The GPU's H.264 encoder can't record a {d}x{d} screen: {s} failed, error 0x{X:0>8}", .{ s.width, s.height, s.call.what, @as(u32, @bitCast(s.call.hr)) }),
+            .screen_no_picture => |seconds| try w.print("Windows gave no picture of the screen for {d} seconds", .{seconds}),
             .no_format => |s| try w.print("The webcam has no format up to {d}x{d} to record", .{ s.width, s.height }),
             .device_format => |d| try w.print("The webcam runs at {f}, not {f} as set", .{ d.got, d.want }),
             .reader_error => try w.writeAll("The webcam stopped (unplugged, or taken by another app)"),
@@ -420,18 +439,20 @@ pub const Problem = union(enum) {
     pub fn hresult(p: Problem) ?win32.HRESULT {
         return switch (p) {
             .call, .camera_call => |c| c.hr,
+            .screen_encoder => |s| s.call.hr,
             else => null,
         };
     }
 
-    /// The camera was busy (another app has it) or blocked (privacy settings): not this
-    /// program's trouble.
+    /// The camera was busy (another app has it) or blocked (privacy settings), or this computer
+    /// has no encoder for it: not this program's trouble.
     pub fn unavailable(p: Problem) bool {
         return switch (p) {
             .camera_call => |c| switch (c.hr) {
                 win32.E_ACCESSDENIED, mf_e_video_recording_device_locked, win32.MF_E_HW_MFT_FAILED_START_STREAMING => true,
                 else => false,
             },
+            .no_encoder, .no_gpu_encoder => true,
             else => false,
         };
     }
@@ -618,10 +639,21 @@ pub const Encoder = struct {
 
     const microsoft_vendor = 0x1414;
 
-    /// The best encoder, not yet started (see start). If it takes D3D11 textures (hardware
-    /// ones do), `gpu` is a device on its adapter, given to it: frames go to it without
-    /// leaving the GPU.
-    pub fn create(gpu: *?Gpu, p: *Problem) error{Failed}!Encoder {
+    /// The best encoder, not yet started (see start): on the GPU `on`, if given and it has one. If
+    /// it takes D3D11 textures (hardware ones do), `gpu` is a device on its adapter, given to
+    /// it: frames go to it without leaving the GPU.
+    pub fn create(on: ?Gpu.Id, gpu: *?Gpu, p: *Problem) error{Failed}!Encoder {
+        const id = on orelse return createAt(0, gpu, p);
+        var encoders: Activates = try .enumH264Encoders(p);
+        defer encoders.deinit();
+        for (encoders.items) |activate| {
+            const adapter = try encoderAdapter(&activate.IMFAttributes, p) orelse continue;
+            const match = switch (adapter) {
+                .luid => |l| sameLuid(l, id.luid),
+                .vendor => |v| v == id.vendor,
+            };
+            if (match) return createFrom(activate, .{ .luid = id.luid }, gpu, p);
+        }
         return createAt(0, gpu, p);
     }
 
@@ -635,15 +667,18 @@ pub const Encoder = struct {
             return error.Failed;
         }
         const activate = encoders.items[index];
+        return createFrom(activate, try encoderAdapter(&activate.IMFAttributes, p), gpu, p);
+    }
+
+    fn createFrom(activate: *win32.IMFActivate, adapter: ?Gpu.Adapter, gpu: *?Gpu, p: *Problem) error{Failed}!Encoder {
         const activate_attrs = &activate.IMFAttributes;
         var e: Encoder = .{ .transform = undefined, .mode = .sync, .activate = activate, .codec = undefined, .hardware = hasAttr(activate_attrs, &win32.MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) };
         e.name_len = (try attrString(activate_attrs, &win32.MFT_FRIENDLY_NAME_Attribute, &e.name_buf, p, "Reading the encoder's name")).len;
-        const adapter = try encoderAdapter(activate_attrs, p);
         e.adapter = adapter;
         try check(p, activate.ActivateObject(win32.IID_IMFTransform, @ptrCast(&e.transform)), "Starting the H.264 encoder");
         errdefer _ = e.transform.IUnknown.Release();
         errdefer _ = activate.ShutdownObject();
-        // Ours too: `encoders` releases its own reference.
+        // Ours too: the caller releases its own reference.
         _ = activate.IUnknown.AddRef();
         errdefer _ = activate.IUnknown.Release();
         try check(p, e.transform.IUnknown.QueryInterface(win32.IID_ICodecAPI, @ptrCast(&e.codec)), "Configuring the encoder");
@@ -1021,6 +1056,8 @@ pub const Gpu = struct {
     /// Which adapter: the encoder's, by its LUID or else its vendor's first.
     pub const Adapter = union(enum) { luid: win32.LUID, vendor: u32 };
 
+    pub const Id = struct { luid: win32.LUID, vendor: u32 };
+
     /// On `want` (the encoder's adapter), or the default one.
     fn init(want_adapter: ?Adapter, p: *Problem) error{Failed}!Gpu {
         var adapter: ?*win32.IDXGIAdapter1 = null;
@@ -1043,7 +1080,7 @@ pub const Gpu = struct {
                 var desc: win32.DXGI_ADAPTER_DESC = undefined;
                 const desc_hr = a.IDXGIAdapter.GetDesc(&desc);
                 const match = !desc_hr.failed and switch (want) {
-                    .luid => |l| desc.AdapterLuid.LowPart == l.LowPart and desc.AdapterLuid.HighPart == l.HighPart,
+                    .luid => |l| sameLuid(desc.AdapterLuid, l),
                     .vendor => |v| desc.VendorId == v,
                 };
                 if (match) {
@@ -1112,10 +1149,11 @@ pub const Capture = struct {
     recorder_lock: record.Lock = .{},
     recorder: ?Attached = null,
     /// The window asked for the encoder to be drained into the recorder before detaching it
-    /// (requestDrain, which sets drain_event); the capture thread drains it and sets
-    /// drained_event.
+    /// (requestDrain); the capture thread drains it and sets drained_event.
     drain_requested: std.atomic.Value(bool) = .init(false),
-    drain_event: win32.HANDLE,
+    /// Set when the window has done something the capture thread acts on: attached a recorder,
+    /// or requested a drain.
+    wake_event: win32.HANDLE,
     drained_event: win32.HANDLE,
     /// Frames encoded and dropped so far (to the recorder or not), for the window (see
     /// bb.setSourceVideoCounts) and to see frames flowing.
@@ -1127,6 +1165,8 @@ pub const Capture = struct {
     pub const Source = union(enum) {
         /// Its symbolic link, from webcam.listDevices. Owned by the capture.
         webcam: [:0]const u16,
+        /// Its id, from screen.Monitor. Owned by the capture.
+        screen: [:0]const u16,
     };
 
     pub const State = union(enum) {
@@ -1169,8 +1209,8 @@ pub const Capture = struct {
             .gpa = gpa,
             .stop_event = createEvent(true),
             .exited_event = createEvent(true),
-            .drain_event = createEvent(false),
-            .drained_event = createEvent(false),
+            .wake_event = createEvent(false),
+            .drained_event = createEvent(true),
         };
         c.thread = std.Thread.spawn(.{}, run, .{c}) catch |e| std.debug.panic("spawning the video capture thread failed: {t}", .{e});
         return c;
@@ -1200,11 +1240,11 @@ pub const Capture = struct {
         c.thread.join();
         win32.closeHandle(c.stop_event);
         win32.closeHandle(c.exited_event);
-        win32.closeHandle(c.drain_event);
+        win32.closeHandle(c.wake_event);
         win32.closeHandle(c.drained_event);
         gpa.free(c.novideo);
         switch (c.source) {
-            .webcam => |link| gpa.free(link),
+            inline else => |id| gpa.free(id),
         }
         gpa.destroy(c);
     }
@@ -1249,6 +1289,7 @@ pub const Capture = struct {
         defer c.recorder_lock.unlock();
         std.debug.assert(c.recorder == null);
         c.recorder = .{ .source = r, .start = recording_start };
+        if (0 == win32.SetEvent(c.wake_event)) win32.panicWin32("SetEvent(video wake)", win32.GetLastError());
     }
 
     /// The window's thread's look at the recorder (it sets and takes it).
@@ -1266,7 +1307,7 @@ pub const Capture = struct {
         if (c.recorderSource() == null or !c.isLive()) return;
         if (0 == win32.ResetEvent(c.drained_event)) win32.panicWin32("ResetEvent(video drained)", win32.GetLastError());
         c.drain_requested.store(true, .release);
-        if (0 == win32.SetEvent(c.drain_event)) win32.panicWin32("SetEvent(video drain)", win32.GetLastError());
+        if (0 == win32.SetEvent(c.wake_event)) win32.panicWin32("SetEvent(video wake)", win32.GetLastError());
     }
 
     /// Waits for a drain requestDrain asked for: until it's done, the thread exits (it
@@ -1352,6 +1393,7 @@ fn run(c: *Capture) void {
     defer mfShutdown();
     const result = switch (c.source) {
         .webcam => |link| webcam.capture(c, link, &p),
+        .screen => |id| screen.capture(c, id, &p),
     };
     result catch |e| switch (e) {
         error.Failed => c.fail(p),
@@ -1372,8 +1414,8 @@ pub const RecorderSink = struct {
     keyframes: KeyframeClock = .{},
 
     /// Encodes a frame, waiting at most `wait` (100ns units) for the encoder to take it. One it
-    /// doesn't take is dropped, and counted in the journal.
-    pub fn encode(s: *RecorderSink, encoder: *Encoder, frame: Frame, wait: u64, p: *Problem) error{Failed}!void {
+    /// doesn't take is dropped, and counted in the journal. Returns whether it took it.
+    pub fn encode(s: *RecorderSink, encoder: *Encoder, frame: Frame, wait: u64, p: *Problem) error{Failed}!bool {
         const now = record.qpc100ns();
         // A recorder's first frame (captured once its recording started) is a keyframe.
         const first = blk: {
@@ -1387,10 +1429,24 @@ pub const RecorderSink = struct {
         if (s.keyframes.due(frame.time) or first) try encoder.forceKeyframe(p);
         if (try encoder.encode(frame, wait, s, p)) {
             if (s.waiting_since == null) s.waiting_since = now;
-        } else {
-            s.refused += 1;
-            _ = s.c.counts.dropped.fetchAdd(1, .monotonic);
+            return true;
         }
+        s.dropped();
+        return false;
+    }
+
+    /// `waiting`: it has had no frame yet, its recording started at `waiting` (QPC, 100ns units).
+    pub fn recorderState(s: *RecorderSink) union(enum) { none, waiting: u64, recording } {
+        s.c.recorder_lock.lock();
+        defer s.c.recorder_lock.unlock();
+        const a = s.c.recorder orelse return .none;
+        return if (a.first == .waiting) .{ .waiting = a.start } else .recording;
+    }
+
+    /// Counts a frame the encoder didn't get.
+    pub fn dropped(s: *RecorderSink) void {
+        s.refused += 1;
+        _ = s.c.counts.dropped.fetchAdd(1, .monotonic);
     }
 
     /// Fails if the encoder has stopped giving frames back.
@@ -1402,7 +1458,7 @@ pub const RecorderSink = struct {
     }
 
     /// Everything the encoder holds, out to the recorder, if the window asked
-    /// (Capture.requestDrain). Call when drain_event is set.
+    /// (Capture.requestDrain). Call when wake_event is set.
     pub fn drainIfAsked(s: *RecorderSink, encoder: *Encoder, p: *Problem) error{Failed}!void {
         if (!s.c.drain_requested.load(.acquire)) return;
         try encoder.drain(s, p);
@@ -1792,10 +1848,10 @@ test "a webcam's file shows NO VIDEO, its encoder's, before its first frame, in 
     // The best encoder, as a webcam records with, and its NO VIDEO.
     var gpu: ?Gpu = null;
     defer if (gpu) |*g| g.deinit();
-    var e: Encoder = try .create(&gpu, &p);
+    var e: Encoder = try .create(null, &gpu, &p);
     defer e.destroy();
     try e.start(f, &p);
-    const nov = try makeNoVideo(gpa, f, &p);
+    const nov = try makeNoVideo(gpa, null, f, &p);
     defer gpa.free(nov);
     var sink: TestMuxSink = .{ .gpa = gpa, .file = .init(gpa) };
     defer {
@@ -1950,10 +2006,10 @@ test "waiting for a capture's drain ends when its thread has exited" {
         .gpa = std.testing.allocator,
         .stop_event = createEvent(true),
         .exited_event = createEvent(true),
-        .drain_event = createEvent(false),
-        .drained_event = createEvent(false),
+        .wake_event = createEvent(false),
+        .drained_event = createEvent(true),
     };
-    defer for ([_]win32.HANDLE{ c.stop_event, c.drain_event, c.drained_event, c.exited_event }) |h| win32.closeHandle(h);
+    defer for ([_]win32.HANDLE{ c.stop_event, c.wake_event, c.drained_event, c.exited_event }) |h| win32.closeHandle(h);
     // Not live, or no recorder: nothing to drain, nothing to wait for.
     c.requestDrain();
     try std.testing.expect(!c.drain_requested.load(.acquire));
@@ -1978,4 +2034,5 @@ const record = @import("record.zig");
 const bb = @import("bb.zig");
 const wasapi = @import("wasapi.zig");
 const webcam = @import("webcam.zig");
+const screen = @import("screen.zig");
 const wintrace = @import("wintrace");

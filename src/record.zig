@@ -229,6 +229,8 @@ pub const TrackInfo = struct {
     novideo: []const u8 = &.{},
     /// Video.
     color: mp4.Color = .unknown,
+    /// Video.
+    video_source: journal.VideoTrackStart.Source = .webcam,
 
     pub const Media = union(enum) {
         audio: Audio,
@@ -1141,6 +1143,7 @@ fn writeTrackStart(r: *Recording, tw: *AudioPoolSource) void {
                 .codec = .h264,
                 .hardware = @intFromBool(v.path != .software),
                 .color = info.color,
+                .source = info.video_source,
                 .width = v.format.width,
                 .height = v.format.height,
                 .fps_num = v.format.fps_num,
@@ -1566,6 +1569,14 @@ const VideoOut = struct {
             .started => |s| if (s.rebase) .{ "No video", s.gap } else .{ "No new frame", s.last_time + t.muxer.nominal_duration },
         };
     }
+
+    fn minMissing(t: *const VideoOut) u64 {
+        return switch (t.start.source) {
+            .webcam => min_missing,
+            .screen => 10_000_000 + min_missing,
+            _ => unreachable, // see checkVideoTrackStart
+        };
+    }
 };
 
 const video_write_buffer_len = 64 * 1024;
@@ -1818,12 +1829,13 @@ fn writeEvent(w: *std.Io.Writer, ms: u64, file_name: ?[]const u8, comptime fmt: 
     try w.flush();
 }
 
+/// More than starting a source takes, or a slow webcam (5 fps) between frames.
+const min_missing = 250 * 10_000;
+
 /// `what` was missing from a file from `from` to `to` (100ns units from the recording's start),
-/// if that's long enough to matter.
-fn logMissing(c: *Compressor, file_name: []const u8, what: []const u8, from: u64, to: u64) void {
-    // More than starting a source takes, or a slow webcam (5 fps) between frames.
-    const min_missing = 250 * 10_000;
-    if (to < from + min_missing) return;
+/// if that's long enough to matter (`min`).
+fn logMissing(c: *Compressor, file_name: []const u8, what: []const u8, from: u64, to: u64, min: u64) void {
+    if (to < from + min) return;
     logEvent(c, c.recording.start_qpc + to, file_name, "{s} for the last {d:.2} s", .{ what, @as(f64, @floatFromInt(to - from)) / 10_000_000 });
 }
 
@@ -2861,7 +2873,7 @@ fn pushRecord(c: *Compressor, t: *OutTrack, rec: RecordIterator.Item, source: re
     const sink: TrackSink = .{ .c = c, .t = t };
     const written_time = t.writtenTime();
     if (!h.flags.timestamp_error) t.received_time = h.capture_qpc -| c.recording.start_qpc;
-    if (t.aligner.idle()) logMissing(c, t.file_name, "No audio", written_time, t.received_time);
+    if (t.aligner.idle()) logMissing(c, t.file_name, "No audio", written_time, t.received_time, min_missing);
     const restarts = t.aligner.stats.restarts;
     const invalid_samples = t.invalid_samples;
     const max = resample.Aligner.maxPacketFrames(rate);
@@ -3023,7 +3035,8 @@ fn findVideo(c: *Compressor, id: u32) ?*VideoOut {
 /// A video track's start is one the compressor takes (it wrote it).
 fn checkVideoTrackStart(c: *Compressor, id: u32, start: journal.VideoTrackStart) Corrupt!void {
     if (start.codec != .h264 or start.width == 0 or start.height == 0 or start.width > 1 << 14 or start.height > 1 << 14 or
-        start.fps_num == 0 or start.fps_den == 0 or std.enums.tagName(mp4.Color, start.color) == null)
+        start.fps_num == 0 or start.fps_den == 0 or std.enums.tagName(mp4.Color, start.color) == null or
+        std.enums.tagName(journal.VideoTrackStart.Source, start.source) == null)
         return c.corrupt(.{ .video_track_format = .{ .track = id } });
     if (start.device_name_len > max_device_name or start.file_name_len == 0 or start.file_name_len > max_file_name or
         start.encoder_name_len > max_encoder_name or start.novideo_len > max_novideo)
@@ -3186,7 +3199,7 @@ fn pushFrame(c: *Compressor, t: *VideoOut, rec: RecordIterator.Item, place: Jour
     };
     // Otherwise it's still waiting for a keyframe.
     if (t.muxer.state == .started and !t.muxer.state.started.rebase) {
-        if (shown_to) |from| logMissing(c, t.file_name, what, from, time);
+        if (shown_to) |from| logMissing(c, t.file_name, what, from, time, t.minMissing());
     }
 }
 
@@ -3222,7 +3235,7 @@ fn finalizeVideo(c: *Compressor, t: *VideoOut, end_qpc: u64) void {
     if (t.muxer.state == .waiting) return videoFailed(c, t, .mux, @intFromEnum(FileProblem.MuxError.no_keyframe), null);
     const end = end_qpc -| c.recording.start_qpc;
     const what, const shown_to = t.shownTo();
-    if (shown_to) |from| logMissing(c, t.file_name, what, from, end);
+    if (shown_to) |from| logMissing(c, t.file_name, what, from, end, t.minMissing());
     if (finishVideoFile(c, t, file, end)) |err| return videoFailed(c, t, .finish, @backingInt(err), null);
     win32.closeHandle(file);
     t.phase = .ended;
@@ -3370,7 +3383,7 @@ fn flushTrack(c: *Compressor, t: *OutTrack) void {
 /// track ends with the recording, then the rest written, the header completed (lengths,
 /// tags), and all of it on the disk.
 fn finalizeTrack(c: *Compressor, t: *OutTrack, end_qpc: u64) void {
-    if (t.aligner.idle()) logMissing(c, t.file_name, "No audio", t.writtenTime(), end_qpc -| c.recording.start_qpc);
+    if (t.aligner.idle()) logMissing(c, t.file_name, "No audio", t.writtenTime(), end_qpc -| c.recording.start_qpc, min_missing);
     t.aligner.finish(c.kernel, end_qpc, TrackSink{ .c = c, .t = t });
     logFaults(c, t);
     encodeStaged(c, t);
@@ -3538,7 +3551,7 @@ fn createNewDir(path: [:0]const u16, err: *win32.WIN32_ERROR) error{Failed}!bool
 }
 
 /// A path built on the stack (see joinPath).
-const PathBuf = [max_path:0]u16;
+pub const PathBuf = [max_path:0]u16;
 /// MAX_PATH, less the terminator it counts.
 const max_path = 259;
 /// A recording's folder's: leaves room for its files' names (see uniqueFileName).
@@ -4571,7 +4584,7 @@ test "a video fragment made again from fewer frames than its checkpoint had is c
     const gpa = std.testing.allocator;
     var c: Compressor = .{ .recording = undefined, .chunk = &.{}, .kernel = undefined };
     defer c.video_tracks.deinit(gpa);
-    const start: journal.VideoTrackStart = .{ .codec = .h264, .hardware = 1, .color = .unknown, .width = 640, .height = 480, .fps_num = 30, .fps_den = 1, .bitrate = 1, .device_name_len = 0, .file_name_len = 1, .encoder_name_len = 0, .novideo_len = 0 };
+    const start: journal.VideoTrackStart = .{ .codec = .h264, .hardware = 1, .color = .unknown, .source = .webcam, .width = 640, .height = 480, .fps_num = 30, .fps_den = 1, .bitrate = 1, .device_name_len = 0, .file_name_len = 1, .encoder_name_len = 0, .novideo_len = 0 };
     for (0..2) |_| try c.video_tracks.append(gpa, .{
         .id = 1,
         .start = start,
@@ -5067,6 +5080,23 @@ test "a recording starts and stops, or says why it couldn't start" {
     r.addTrack(1, info).?.close(.{ .failed = .init("The microphone was disconnected", .{}) });
     r.addTrack(2, info).?.close(.removed);
     r.addTrack(3, info).?.close(.recording_end);
+    try finishTestRecording(r, hwnd);
+    const log = readTestEvents(std.testing.allocator, dir);
+    defer std.testing.allocator.free(log);
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    for ([_][]const u8{ "  Mic.flac: The microphone was disconnected", "  Mic.flac: Removed", "  Recording stopped" }) |event|
+        try std.testing.expect(std.mem.endsWith(u8, lines.next().?, event));
+    try std.testing.expectEqualStrings("", lines.rest());
+    for ([_][]const u8{ "events.log", "Mic.flac" }) |name| {
+        var path_buf: PathBuf = undefined;
+        if (0 == win32.DeleteFileW(joinPath(&path_buf, dir, name))) win32.panicWin32("DeleteFile(test)", win32.GetLastError());
+    }
+    // Its journal and lock are gone.
+    if (0 == win32.RemoveDirectoryW(dir)) win32.panicWin32("RemoveDirectory(test)", win32.GetLastError());
+}
+
+/// Stops it once its tracks are closed, and waits for its files.
+pub fn finishTestRecording(r: *Recording, hwnd: win32.HWND) !void {
     r.stop();
     var msg: win32.MSG = undefined;
     while (true) switch (win32.GetMessageW(&msg, hwnd, failed_msg, finished_msg)) {
@@ -5083,18 +5113,6 @@ test "a recording starts and stops, or says why it couldn't start" {
             if (debug_allocator.deinit() == .leak) std.debug.panic("the recording leaked memory", .{});
         }
     }.check);
-    const log = readTestEvents(std.testing.allocator, dir);
-    defer std.testing.allocator.free(log);
-    var lines = std.mem.splitScalar(u8, log, '\n');
-    for ([_][]const u8{ "  Mic.flac: The microphone was disconnected", "  Mic.flac: Removed", "  Recording stopped" }) |event|
-        try std.testing.expect(std.mem.endsWith(u8, lines.next().?, event));
-    try std.testing.expectEqualStrings("", lines.rest());
-    for ([_][]const u8{ "events.log", "Mic.flac" }) |name| {
-        var path_buf: PathBuf = undefined;
-        if (0 == win32.DeleteFileW(joinPath(&path_buf, dir, name))) win32.panicWin32("DeleteFile(test)", win32.GetLastError());
-    }
-    // Its journal and lock are gone.
-    if (0 == win32.RemoveDirectoryW(dir)) win32.panicWin32("RemoveDirectory(test)", win32.GetLastError());
 }
 
 test "a track with more channels than FLAC stores is reported as damage" {
@@ -5114,7 +5132,7 @@ test "a track with more channels than FLAC stores is reported as damage" {
 
 var test_dirs: u32 = 0;
 
-fn testTempDir(buf: *PathBuf) [:0]const u16 {
+pub fn testTempDir(buf: *PathBuf) [:0]const u16 {
     var tmp: [max_path]u16 = undefined;
     const n = win32.GetTempPathW(tmp.len, @ptrCast(&tmp));
     if (n == 0 or n >= tmp.len) win32.panicWin32("GetTempPath", win32.GetLastError());
@@ -5200,7 +5218,7 @@ fn copyTestDir(from: []const u16, to: []const u16) void {
 }
 
 /// Deletes the test folder and everything in it (folders one level down, files in those).
-fn removeTestDir(dir: [:0]const u16) void {
+pub fn removeTestDir(dir: [:0]const u16) void {
     const Ctx = struct {
         dir: []const u16,
         fn delete(ctx: @This(), name: []const u16) void {

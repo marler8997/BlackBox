@@ -107,21 +107,21 @@ const first_frame_ms = 10_000;
 ///
 /// The camera's reader runs asynchronously: it hands each frame to a callback (on Media
 /// Foundation's thread), which signals the capture thread. The capture thread waits for that,
-/// for stop_event and for drain_event, with a timeout, as an audio capture waits for its
+/// for stop_event and for wake_event, with a timeout, as an audio capture waits for its
 /// packets: so stopping doesn't wait for the camera, and a camera that stops sending fails
 /// after a timeout, all on its own thread. (A synchronous read can't be woken: it waits for
 /// the next frame whatever else happens, even the camera being shut down.)
 pub fn capture(c: *video.Capture, symbolic_link: [:0]const u16, p: *video.Problem) error{Failed}!void {
     var gpu: ?video.Gpu = null;
     defer if (gpu) |*g| g.deinit();
-    var encoder: video.Encoder = try .create(&gpu, p);
+    var encoder: video.Encoder = try .create(null, &gpu, p);
     defer encoder.destroy();
     const callback = ReaderCallback.create(c.gpa);
     defer callback.release();
     var camera: Camera = try .open(symbolic_link, if (gpu) |*g| g else null, callback, p);
     defer camera.close();
     try encoder.start(camera.format, p);
-    c.novideo = try video.makeNoVideo(c.gpa, camera.format, p);
+    c.novideo = try video.makeNoVideo(c.gpa, null, camera.format, p);
 
     var live = encoder.liveStatus(camera.format, gpu != null);
     {
@@ -143,7 +143,7 @@ fn captureFrames(c: *video.Capture, live: bb.SourceStatus.VideoLive, camera: *Ca
     // whatever else wakes the thread meanwhile (drains, frameless stream ticks).
     var last_frame_qpc = record.qpc100ns();
     try camera.request(p);
-    const handles = [_]?win32.HANDLE{ c.stop_event, c.drain_event, camera.callback.event };
+    const handles = [_]?win32.HANDLE{ c.stop_event, c.wake_event, camera.callback.event };
     while (true) {
         const limit_hns = @as(u64, if (number == 0) first_frame_ms else stall_ms) * 10_000;
         const now = record.qpc100ns();
@@ -156,7 +156,7 @@ fn captureFrames(c: *video.Capture, live: bb.SourceStatus.VideoLive, camera: *Ca
         const timeout: u32 = @intCast((limit_hns - waited + 9_999) / 10_000);
         switch (@backingInt(win32.WaitForMultipleObjects(handles.len, &handles, 0, timeout))) {
             0 => return, // stop_event
-            1 => { // drain_event
+            1 => { // wake_event
                 try sink.drainIfAsked(encoder, p);
                 continue;
             },
@@ -174,7 +174,7 @@ fn captureFrames(c: *video.Capture, live: bb.SourceStatus.VideoLive, camera: *Ca
         defer number += 1;
         // Cameras may give two frames almost at once: the encoder gets a frame's time to ask for
         // the second. One that needs longer can't keep up, and would fall ever further behind.
-        try sink.encode(encoder, frame, @intCast(encoder.frame_duration), p);
+        _ = try sink.encode(encoder, frame, @intCast(encoder.frame_duration), p);
     }
 }
 
@@ -633,10 +633,10 @@ test "a webcam is live from its first frame, not before" {
         .gpa = std.testing.allocator,
         .stop_event = video.createEvent(true),
         .exited_event = video.createEvent(true),
-        .drain_event = video.createEvent(false),
-        .drained_event = video.createEvent(false),
+        .wake_event = video.createEvent(false),
+        .drained_event = video.createEvent(true),
     };
-    defer for ([_]win32.HANDLE{ c.stop_event, c.drain_event, c.drained_event, c.exited_event }) |h| win32.closeHandle(h);
+    defer for ([_]win32.HANDLE{ c.stop_event, c.wake_event, c.drained_event, c.exited_event }) |h| win32.closeHandle(h);
     const callback = ReaderCallback.create(std.testing.allocator);
     defer callback.release();
 

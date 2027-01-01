@@ -10,6 +10,7 @@ const usage =
     \\                            damaged, says how and removes nothing.
     \\  blackbox webcams          list the webcams, the formats each delivers, and the H.264
     \\                            encoders that could record them.
+    \\  blackbox screens          list the screens, and the GPU that drives each.
     \\
 ;
 
@@ -71,6 +72,13 @@ fn run(init: std.process.Init.Minimal) !u8 {
             return 1;
         }
         return webcams(io);
+    }
+    if (std.mem.eql(u8, command, "screens")) {
+        if (args.next() != null) {
+            try print(io, .stderr(), "blackbox screens takes no arguments\n\n" ++ usage, .{});
+            return 1;
+        }
+        return screens(gpa, io);
     }
     try print(io, .stderr(), "blackbox: unknown command '{s}'\n\n" ++ usage, .{command});
     return 1;
@@ -144,6 +152,26 @@ fn webcams(io: std.Io) !u8 {
     return 0;
 }
 
+fn screens(gpa: std.mem.Allocator, io: std.Io) !u8 {
+    if (native_os != .windows) {
+        try print(io, .stderr(), "blackbox screens: screens are Windows only for now\n", .{});
+        return 1;
+    }
+    var buf: [1024]u8 = undefined;
+    var file_writer = std.Io.File.stdout().writerStreaming(io, &buf);
+    var p: video.Problem = undefined;
+    screen.probe(gpa, &file_writer.interface, &p) catch |err| switch (err) {
+        error.WriteFailed => return file_writer.err.?,
+        error.Failed => {
+            file_writer.interface.flush() catch return file_writer.err.?;
+            try print(io, .stderr(), "blackbox screens: {f}\n", .{p});
+            return 1;
+        },
+    };
+    file_writer.interface.flush() catch return file_writer.err.?;
+    return 0;
+}
+
 /// Prints to stdout or stderr. A failed write is the file's own error (WriteFailed only
 /// says that one happened).
 fn print(io: std.Io, file: std.Io.File, comptime fmt: []const u8, args: anytype) std.Io.File.Writer.Error!void {
@@ -160,4 +188,5 @@ const wintrace = @import("wintrace");
 const record = if (native_os == .windows) @import("record.zig") else struct {};
 const video = if (native_os == .windows) @import("video.zig") else struct {};
 const webcam = if (native_os == .windows) @import("webcam.zig") else struct {};
+const screen = if (native_os == .windows) @import("screen.zig") else struct {};
 const win32 = @import("win32").everything;

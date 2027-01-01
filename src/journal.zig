@@ -210,7 +210,7 @@ pub const VideoTrackStart = extern struct {
     /// The encoder is the GPU's.
     hardware: u8,
     color: mp4.Color,
-    reserved0: u8 = 0,
+    source: Source,
     width: u32,
     height: u32,
     /// Frames per second, as a fraction, as the camera was asked for. Frames are timed by
@@ -226,6 +226,13 @@ pub const VideoTrackStart = extern struct {
     novideo_len: u32,
 
     pub const Codec = enum(u8) { h264 = 1, _ };
+
+    pub const Source = enum(u8) {
+        webcam = 0,
+        /// A frame when it changes, or after a second.
+        screen = 1,
+        _,
+    };
 
     comptime {
         std.debug.assert(@sizeOf(VideoTrackStart) == 36);
@@ -297,6 +304,7 @@ test "the layout on disk" {
     try expectOffset(VideoTrackStart, "codec", 0);
     try expectOffset(VideoTrackStart, "hardware", 1);
     try expectOffset(VideoTrackStart, "color", 2);
+    try expectOffset(VideoTrackStart, "source", 3);
     try expectOffset(VideoTrackStart, "width", 4);
     try expectOffset(VideoTrackStart, "height", 8);
     try expectOffset(VideoTrackStart, "fps_num", 12);
@@ -308,6 +316,8 @@ test "the layout on disk" {
     try std.testing.expectEqual(1, @intFromEnum(VideoTrackStart.Codec.h264));
     try std.testing.expectEqual(0, @backingInt(mp4.Color.unknown));
     try std.testing.expectEqual(1, @backingInt(mp4.Color.bt709));
+    try std.testing.expectEqual(0, @backingInt(VideoTrackStart.Source.webcam));
+    try std.testing.expectEqual(1, @backingInt(VideoTrackStart.Source.screen));
 
     const h: Header = .{ .len = 0, .track = 0, .seq = 0, .kind = .audio };
     try std.testing.expectEqualStrings("BBCH", std.mem.asBytes(&h)[0..4]);
