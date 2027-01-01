@@ -390,6 +390,7 @@ pub const Corruption = union(enum) {
     checkpoint_timing: struct { track: u32 },
     journal_open: struct { file: u32, err: u32 },
     journal_header: struct { file: u32 },
+    journal_version: struct { file: u32, version: u32 },
     journal_damaged: struct { file: u32, at: u64, chunk: u64, expected: u64 },
     journal_crc: struct { file: u32, chunk: u64 },
     journal_read: struct { file: u32, err: u32 },
@@ -426,6 +427,7 @@ pub const Corruption = union(enum) {
             .checkpoint_timing => |t| try w.print("checkpoint.bin: track {d}'s timing state doesn't fit it", .{t.track}),
             .journal_open => |j| try w.print("opening journal file {d} failed, error {d}", .{ j.file, j.err }),
             .journal_header => |j| try w.print("journal file {d} has a bad header", .{j.file}),
+            .journal_version => |j| try w.print("journal file {d} is version {d}, this Black Box only reads version {d}: use the one that recorded it", .{ j.file, j.version, journal.file_version }),
             .journal_damaged => |j| try w.print("journal file {d} is damaged at {d}: chunk {d} where {d} should be", .{ j.file, j.at, j.chunk, j.expected }),
             .journal_crc => |j| try w.print("journal file {d}: chunk {d} fails its CRC", .{ j.file, j.chunk }),
             .journal_read => |j| try w.print("reading journal file {d} failed, error {d}", .{ j.file, j.err }),
@@ -2670,6 +2672,9 @@ fn openSegmentForReading(c: *Compressor, index: u32, resuming: bool) Corrupt!boo
     c.segment_open = true;
     var header: journal.FileHeader = undefined;
     const read = try readAt(c, std.mem.asBytes(&header), 0);
+    // Before the other fields: another version may have them elsewhere.
+    if (read and header.magic == journal.file_magic and header.version != journal.file_version)
+        return c.corrupt(.{ .journal_version = .{ .file = index, .version = header.version } });
     const follows = if (resuming) header.first_seq <= c.next_seq else header.first_seq == c.next_seq;
     const ok = read and header.magic == journal.file_magic and header.index == index and
         follows and header.capacity != 0 and header.capacity % journal.chunk_align == 0;
@@ -4607,6 +4612,38 @@ test "a damaged checkpoint is reported, not crashed on, and nothing is removed" 
     try std.testing.expect(recovery == .corrupt);
     try std.testing.expect(recovery.corrupt == .checkpoint_version);
     try std.testing.expect(hasTestJournal(dir));
+}
+
+test "another version's journal isn't recovered, and isn't removed" {
+    global_gpa = std.testing.allocator;
+    const gpa = std.testing.allocator;
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+    for ([_]u32{ journal.file_version + 1, journal.file_version }) |version| {
+        var name_buf: [16]u8 = undefined;
+        var dir_buf: PathBuf = undefined;
+        const dir = joinPath(&dir_buf, root, std.fmt.bufPrint(&name_buf, "version{d}", .{version}) catch unreachable);
+        makeTestDir(dir);
+        {
+            var path_buf: PathBuf = undefined;
+            const h = win32.CreateFileW(joinPath(&path_buf, dir, "journal-000000.bbj"), .{ .FILE_WRITE_DATA = 1 }, .{}, null, .CREATE_NEW, .{ .FILE_ATTRIBUTE_NORMAL = 1 }, null);
+            if (h == win32.INVALID_HANDLE_VALUE) win32.panicWin32("CreateFile(test)", win32.GetLastError());
+            defer win32.closeHandle(h);
+            const header: journal.FileHeader = .{ .version = version, .index = 0, .capacity = test_journal_capacity, .first_seq = 0, .start_qpc = 1, .started = @splat(0) };
+            try std.testing.expect(writeAt(h, 0, std.mem.asBytes(&header)));
+        }
+        var failures: std.ArrayList(Recording.Failure) = .empty;
+        defer failures.deinit(gpa);
+        const recovery = recover(dir, &failures, gpa);
+        if (version == journal.file_version) {
+            try std.testing.expectEqual(Recovery.finished, recovery);
+            try std.testing.expect(!hasTestJournal(dir));
+        } else {
+            try std.testing.expectEqual(Recovery{ .corrupt = .{ .journal_version = .{ .file = 0, .version = version } } }, recovery);
+            try std.testing.expect(hasTestJournal(dir));
+        }
+    }
 }
 
 test "a file that can't be finished keeps the journal, and a recovery finishes it" {

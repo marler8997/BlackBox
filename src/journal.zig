@@ -28,7 +28,7 @@ pub const chunk_align = 64;
 /// A journal file's first bytes; the data area starts at `data_start`.
 pub const FileHeader = extern struct {
     magic: u32 = file_magic,
-    version: u32 = 1,
+    version: u32 = file_version,
     /// Its place in the recording's journal files: journal-000000.bbj is 0.
     index: u32,
     reserved: u32 = 0,
@@ -46,6 +46,7 @@ pub const FileHeader = extern struct {
 };
 
 pub const file_magic: u32 = std.mem.readInt(u32, "BBJF", .little);
+pub const file_version = 1;
 
 pub const Kind = enum(u8) {
     /// A track's first chunk. Payload: TrackStart then its strings.
