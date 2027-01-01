@@ -1,0 +1,2 @@
+# msvcup recipe: the part of the Windows SDK with the .winmd files, which describe the WinRT API.
+winsdk-{version} version={version} "fileName=Installers/Windows SDK for Windows Store Apps Contracts-*"

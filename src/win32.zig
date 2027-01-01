@@ -2472,6 +2472,7 @@ fn expectOk(hr: win32.HRESULT) !void {
 test {
     _ = bb;
     _ = record;
+    _ = @import("screen.zig");
     _ = @import("flac.zig");
     _ = @import("journal.zig");
     _ = @import("maxstring.zig");

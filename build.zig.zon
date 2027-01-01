@@ -28,6 +28,14 @@
             .url = "git+https://github.com/marler8997/fxc-zig#9ed24e1dbfea5422f71c52d5173e613b18667ff0",
             .hash = "fxc-0.0.0-Mfi-wsWbAACSH2dnA9CHoHhFtNfvLUAvpFl2xMMqLFTj",
         },
+        .msvcup = .{
+            .url = "git+https://github.com/marler8997/msvcup#d7ae687270b63b6189d4fe6befe1cb48113daa0c",
+            .hash = "msvcup-0.0.0-Rxc49dtyBQAgY54j2P92L2Fcy82Zn9lASEQrZtZxqahr",
+        },
+        .winrt = .{
+            .url = "git+https://github.com/marler8997/winrt-zig#22313b6a95b65c1dd976a37448fea8d6837c68a7",
+            .hash = "winrt-0.0.0-MXY4j13mAABMCwiPtbYKUCHLKqlhDUOJ6VLoNKbQfy4U",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "dialog", "src" },
 }

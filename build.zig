@@ -1,14 +1,42 @@
+const winsdk_channel = "vs18-stable";
+const winsdk_version = "10.0.28000.6";
+
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const win32_mod = b.dependency("win32", .{}).module("win32");
     const wintrace_mod = b.dependency("wintrace", .{}).module("wintrace");
 
+    // Zig bindings for the WinRT API (Windows.Graphics.Capture), generated from the .winmd files
+    // msvcup installs.
+    const winrt_mod = blk: {
+        const msvcup = b.addRunArtifact(b.dependency("msvcup", .{
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }).artifact("msvcup"));
+        msvcup.addArgs(&.{ "install", "--manifest-update-off", "--channel", winsdk_channel, "--lock-file" });
+        msvcup.addFileArg(b.path("tools/winsdk.lock"));
+        msvcup.addArg("--add-recipes");
+        msvcup.addFileArg(b.path("tools/winsdk.recipes"));
+        msvcup.addArg("--no-builtin-recipes");
+        const winsdk = msvcup.addOutputDirectoryArg("winsdk");
+        msvcup.addArg("winsdk-" ++ winsdk_version);
+        // The last number in the version is always 0 in the SDK's directory names.
+        const references = winsdk.path(b, "Windows Kits/10/References/10.0.28000.0");
+        const winmds: []const std.Build.LazyPath = &.{
+            references.path(b, "Windows.Foundation.UniversalApiContract/20.0.0.0/Windows.Foundation.UniversalApiContract.winmd"),
+            // These two have types the first one uses.
+            references.path(b, "Windows.Foundation.FoundationContract/4.0.0.0/Windows.Foundation.FoundationContract.winmd"),
+            references.path(b, "Windows.Networking.Connectivity.WwanContract/3.0.0.0/Windows.Networking.Connectivity.WwanContract.winmd"),
+        };
+        break :blk b.dependency("winrt", .{ .winmds = winmds }).module("winrt");
+    };
+
     // Screen capture's BGRA-to-NV12 shader.
     const nv12_cso = blk: {
         const fxc = b.addRunArtifact(b.dependency("fxc", .{
-            .channel = "vs18-stable",
-            .sdk_version = "10.0.28000.6",
+            .channel = winsdk_channel,
+            .sdk_version = winsdk_version,
             .lock_file = b.path("tools/fxc.lock"),
         }).artifact("fxc"));
         fxc.addArgs(&.{ "-T", "cs_5_0", "-O3", "-WX", "-Fo" });
@@ -59,6 +87,7 @@ pub fn build(b: *std.Build) void {
         arch.* = addArch(b, cpu_arch, .{
             .optimize = optimize,
             .win32 = win32_mod,
+            .winrt = winrt_mod,
             .wintrace = wintrace_mod,
             .dialog = dialog_mod,
             .std = patched_std,
@@ -71,6 +100,7 @@ pub fn build(b: *std.Build) void {
         const installer = addInstaller(b, a, &archs, .{
             .optimize = optimize,
             .win32 = win32_mod,
+            .winrt = winrt_mod,
             .wintrace = wintrace_mod,
             .dialog = dialog_mod,
             .std = patched_std,
@@ -162,6 +192,7 @@ pub fn build(b: *std.Build) void {
 const Shared = struct {
     optimize: std.builtin.OptimizeMode,
     win32: *std.Build.Module,
+    winrt: *std.Build.Module,
     wintrace: *std.Build.Module,
     dialog: *std.Build.Module,
     std: *std.Build.Module,
@@ -191,6 +222,7 @@ fn addArch(b: *std.Build, cpu_arch: std.Target.Cpu.Arch, shared: Shared) Arch {
         .imports = &.{
             .{ .name = "std", .module = shared.std },
             .{ .name = "win32", .module = shared.win32 },
+            .{ .name = "winrt", .module = shared.winrt },
             .{ .name = "wintrace", .module = shared.wintrace },
             .{ .name = "dialog", .module = shared.dialog },
         },
