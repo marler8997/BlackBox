@@ -754,6 +754,25 @@ pub const Encoder = struct {
         try setCodecValue(e.codec, win32.CLSID_CODECAPI_AVEncVideoForceKeyFrame, .u32, 1, p, "Asking the encoder for a keyframe");
     }
 
+    /// For bb: what it encodes, and how. `on_gpu`: the frames come as textures.
+    pub fn liveStatus(e: *const Encoder, format: VideoFormat, on_gpu: bool) bb.SourceStatus.VideoLive {
+        var live: bb.SourceStatus.VideoLive = .{
+            .format = .{ .width = format.width, .height = format.height, .fps_num = format.fps_num, .fps_den = format.fps_den },
+            .bitrate = format.bitrate(),
+            .path = if (on_gpu) .gpu else if (e.hardware) .hardware else .software,
+        };
+        const encoder_name = bb.truncateUtf8(e.name(), live.encoder_buf.len);
+        @memcpy(live.encoder_buf[0..encoder_name.len], encoder_name);
+        live.encoder_len = @intCast(encoder_name.len);
+        if (e.hardware) {
+            var buf: [max_adapter_name]u8 = undefined;
+            const gpu_name = bb.truncateUtf8(adapterName(e.adapter, &buf), live.gpu_buf.len);
+            @memcpy(live.gpu_buf[0..gpu_name.len], gpu_name);
+            live.gpu_len = @intCast(gpu_name.len);
+        }
+        return live;
+    }
+
     pub fn isDraining(e: *const Encoder) bool {
         return switch (e.mode) {
             .sync => false,
@@ -1067,6 +1086,346 @@ pub const Gpu = struct {
         _ = g.manager.IUnknown.Release();
         _ = g.device.IUnknown.Release();
         g.* = undefined;
+    }
+};
+
+/// A video source being captured and encoded, for a bb source: on its own thread, from the
+/// source to the encoder (frames staying on the GPU when the encoder takes them), and the
+/// encoded frames to a recorder while recording. Posts wasapi.status_msg like an audio capture.
+pub const Capture = struct {
+    /// Which bb source this is for.
+    id: u32,
+    source: Source,
+    hwnd: win32.HWND,
+    thread: std.Thread,
+    gpa: std.mem.Allocator,
+    /// Written by the thread, which then posts status_msg; read by the window's thread.
+    state_lock: record.Lock = .{},
+    state: State = .starting,
+    /// Set by destroy: the thread stops, now.
+    stop_event: win32.HANDLE,
+    /// Set when the thread is done (failed or stopped), for waitDrained.
+    exited_event: win32.HANDLE,
+    /// The recorder this capture's frames go to while recording. Set and taken on the
+    /// window's thread (attachRecorder, detachRecorder), used by the capture thread, under the
+    /// lock.
+    recorder_lock: record.Lock = .{},
+    recorder: ?Attached = null,
+    /// The window asked for the encoder to be drained into the recorder before detaching it
+    /// (requestDrain, which sets drain_event); the capture thread drains it and sets
+    /// drained_event.
+    drain_requested: std.atomic.Value(bool) = .init(false),
+    drain_event: win32.HANDLE,
+    drained_event: win32.HANDLE,
+    /// Frames encoded and dropped so far (to the recorder or not), for the window (see
+    /// bb.setSourceVideoCounts) and to see frames flowing.
+    counts: bb.VideoCounts = .{},
+    /// What its recordings' files show while there's no video from it (see makeNoVideo):
+    /// made by the capture thread before it goes live, read by the window's thread after.
+    novideo: []u8 = &.{},
+
+    pub const Source = union(enum) {
+        /// Its symbolic link, from webcam.listDevices. Owned by the capture.
+        webcam: [:0]const u16,
+    };
+
+    pub const State = union(enum) {
+        starting,
+        /// What it captures and how it's encoded.
+        live: bb.SourceStatus.VideoLive,
+        failed: struct {
+            message: bb.Message,
+            /// See Problem.unavailable.
+            unavailable: bool,
+        },
+    };
+
+    const Attached = struct {
+        source: *record.AudioPoolSource,
+        /// When its recording started, QPC in 100ns units: frames captured before aren't its.
+        start: u64,
+        first: union(enum) {
+            /// No frame of its yet: the first captured from `start` on is made a keyframe, so
+            /// its file starts with one instead of waiting up to two seconds for the next.
+            waiting,
+            /// That frame's time: what the encoder gives back from before it (held while the
+            /// recorder was attached) isn't the recorder's.
+            from: i64,
+        } = .waiting,
+    };
+
+    /// An encoder that takes frames and gives none back for this long has stopped. Encoders
+    /// hold frames to look ahead (Windows' software one 18 frames: 3.6 seconds at 5 fps).
+    const encoder_stall_ms = 10_000;
+
+    /// Allocates a capture and starts its thread. Stop it with `destroy`.
+    pub fn create(gpa: std.mem.Allocator, id: u32, source: Source, hwnd: win32.HWND) *Capture {
+        const c = gpa.create(Capture) catch @panic("out of memory");
+        c.* = .{
+            .id = id,
+            .source = source,
+            .hwnd = hwnd,
+            .thread = undefined,
+            .gpa = gpa,
+            .stop_event = createEvent(true),
+            .exited_event = createEvent(true),
+            .drain_event = createEvent(false),
+            .drained_event = createEvent(false),
+        };
+        c.thread = std.Thread.spawn(.{}, run, .{c}) catch |e| std.debug.panic("spawning the video capture thread failed: {t}", .{e});
+        return c;
+    }
+
+    /// Asks the thread to stop, without waiting: see hasExited, then destroy.
+    pub fn requestStop(c: *Capture) void {
+        if (0 == win32.SetEvent(c.stop_event)) win32.panicWin32("SetEvent(video stop)", win32.GetLastError());
+    }
+
+    /// Whether the thread has ended: destroy won't wait.
+    pub fn hasExited(c: *Capture) bool {
+        return signaled(c.exited_event);
+    }
+
+    /// Whether a drain requestDrain asked for is done (or the thread has ended), without
+    /// waiting: see waitDrained.
+    pub fn drainDone(c: *Capture) bool {
+        return !c.drain_requested.load(.acquire) or signaled(c.drained_event) or signaled(c.exited_event);
+    }
+
+    /// Stops the thread and frees the capture. The thread waits only on its events, the
+    /// encoder (bounded, see Encoder.drain) and Media Foundation; closing a camera is
+    /// what takes longest (a few hundred milliseconds on the dev machine's).
+    pub fn destroy(c: *Capture, gpa: std.mem.Allocator) void {
+        c.requestStop();
+        c.thread.join();
+        win32.closeHandle(c.stop_event);
+        win32.closeHandle(c.exited_event);
+        win32.closeHandle(c.drain_event);
+        win32.closeHandle(c.drained_event);
+        gpa.free(c.novideo);
+        switch (c.source) {
+            .webcam => |link| gpa.free(link),
+        }
+        gpa.destroy(c);
+    }
+
+    /// The status for bb. Call on the window's thread, after status_msg.
+    pub fn sourceStatus(c: *Capture) bb.SourceStatus {
+        c.state_lock.lock();
+        defer c.state_lock.unlock();
+        return switch (c.state) {
+            .starting => .starting,
+            .live => |l| .{ .live = .{ .video = l } },
+            .failed => |f| .{ .failed = f.message },
+        };
+    }
+
+    pub fn isLive(c: *Capture) bool {
+        c.state_lock.lock();
+        defer c.state_lock.unlock();
+        return c.state == .live;
+    }
+
+    /// What its files show while there's no video from it. Once it's been live (made before,
+    /// and not changed after, even if it fails).
+    pub fn noVideo(c: *Capture) []const u8 {
+        return c.novideo;
+    }
+
+    /// The track details for the recorder, if it's live: it can fail any time before.
+    pub fn trackVideo(c: *Capture) ?record.TrackInfo.Video {
+        c.state_lock.lock();
+        defer c.state_lock.unlock();
+        return switch (c.state) {
+            .live => |l| l,
+            .starting, .failed => null,
+        };
+    }
+
+    /// From the window's thread, once live: frames captured from `recording_start` (QPC,
+    /// 100ns units) on go to `r`, the first a keyframe.
+    pub fn attachRecorder(c: *Capture, r: *record.AudioPoolSource, recording_start: u64) void {
+        c.recorder_lock.lock();
+        defer c.recorder_lock.unlock();
+        std.debug.assert(c.recorder == null);
+        c.recorder = .{ .source = r, .start = recording_start };
+    }
+
+    /// The window's thread's look at the recorder (it sets and takes it).
+    pub fn recorderSource(c: *Capture) ?*record.AudioPoolSource {
+        c.recorder_lock.lock();
+        defer c.recorder_lock.unlock();
+        return if (c.recorder) |a| a.source else null;
+    }
+
+    /// From the window's thread, before detachRecorder: asks the capture thread to drain the
+    /// encoder into the recorder, so the frames it still holds (up to its lookahead) reach the
+    /// file. waitDrained waits for that. Stopping several captures, ask them all first,
+    /// then wait for each: they drain at once.
+    pub fn requestDrain(c: *Capture) void {
+        if (c.recorderSource() == null or !c.isLive()) return;
+        if (0 == win32.ResetEvent(c.drained_event)) win32.panicWin32("ResetEvent(video drained)", win32.GetLastError());
+        c.drain_requested.store(true, .release);
+        if (0 == win32.SetEvent(c.drain_event)) win32.panicWin32("SetEvent(video drain)", win32.GetLastError());
+    }
+
+    /// Waits for a drain requestDrain asked for: until it's done, the thread exits (it
+    /// failed), or `deadline` (QPC, 100ns units; one deadline for all the captures stopping,
+    /// see drainDeadline). Past it, what the encoder holds is lost, but recording stops on
+    /// time.
+    pub fn waitDrained(c: *Capture, deadline: u64) void {
+        if (!c.drain_requested.load(.acquire)) return;
+        defer c.drain_requested.store(false, .release);
+        const now = record.qpc100ns();
+        const ms: u32 = if (now >= deadline) 0 else @intCast((deadline - now) / 10_000);
+        const handles = [_]?win32.HANDLE{ c.drained_event, c.exited_event };
+        switch (@backingInt(win32.WaitForMultipleObjects(handles.len, &handles, 0, ms))) {
+            0, 1, @backingInt(win32.WAIT_TIMEOUT) => {},
+            else => win32.panicWin32("WaitForMultipleObjects(video drained)", win32.GetLastError()),
+        }
+    }
+
+    /// The deadline for captures asked to drain now (waitDrained).
+    pub fn drainDeadline() u64 {
+        return record.qpc100ns() + drain_wait_ms * 10_000;
+    }
+
+    const drain_wait_ms = 500;
+
+    /// From the window's thread. After this the capture thread doesn't touch the recorder.
+    pub fn detachRecorder(c: *Capture) ?*record.AudioPoolSource {
+        c.recorder_lock.lock();
+        defer c.recorder_lock.unlock();
+        defer c.recorder = null;
+        return if (c.recorder) |a| a.source else null;
+    }
+
+    pub fn setState(c: *Capture, state: State) void {
+        {
+            c.state_lock.lock();
+            defer c.state_lock.unlock();
+            c.state = state;
+        }
+        if (0 == win32.PostMessageW(c.hwnd, wasapi.status_msg, c.id, 0)) win32.panicWin32("PostMessage(capture status)", win32.GetLastError());
+    }
+
+    fn fail(c: *Capture, p: Problem) void {
+        c.setState(.{ .failed = .{ .message = .init("{f}", .{p}), .unavailable = p.unavailable() } });
+    }
+};
+
+/// Whether an event is set, without waiting. An auto-reset one is reset by it.
+fn signaled(event: win32.HANDLE) bool {
+    return switch (@backingInt(win32.WaitForSingleObject(event, 0))) {
+        @backingInt(win32.WAIT_OBJECT_0) => true,
+        @backingInt(win32.WAIT_TIMEOUT) => false,
+        else => win32.panicWin32("WaitForSingleObject(video event)", win32.GetLastError()),
+    };
+}
+
+/// A Win32 event, manual-reset or auto-reset, not set.
+pub fn createEvent(manual_reset: bool) win32.HANDLE {
+    return win32.CreateEventW(null, @intFromBool(manual_reset), 0, null) orelse win32.panicWin32("CreateEvent", win32.GetLastError());
+}
+
+fn run(c: *Capture) void {
+    // However the thread ends: waitDrained stops waiting.
+    defer if (0 == win32.SetEvent(c.exited_event)) win32.panicWin32("SetEvent(video exited)", win32.GetLastError());
+    // Like main, leaves room to report a stack overflow on this thread.
+    var guarantee: u32 = wintrace.stack_guarantee;
+    if (0 == wintrace.SetThreadStackGuarantee(&guarantee)) win32.panicWin32("SetThreadStackGuarantee", win32.GetLastError());
+    {
+        const hr = win32.CoInitializeEx(null, win32.COINIT_MULTITHREADED);
+        if (hr.failed) win32.panicHresult("CoInitializeEx", hr);
+    }
+    defer win32.CoUninitialize();
+    // Scheduled ahead of ordinary threads (MMCSS "Capture"), so a busy machine doesn't make it
+    // miss frames.
+    var task_index: u32 = 0;
+    const mmcss = win32.AvSetMmThreadCharacteristicsW(win32.L("Capture"), &task_index) orelse
+        return c.fail(.{ .mmcss = @intFromEnum(win32.GetLastError()) });
+    defer if (0 == win32.AvRevertMmThreadCharacteristics(mmcss)) win32.panicWin32("AvRevertMmThreadCharacteristics", win32.GetLastError());
+    var p: Problem = undefined;
+    mfStartup(&p) catch |err| switch (err) {
+        error.Failed => return c.fail(p),
+    };
+    defer mfShutdown();
+    const result = switch (c.source) {
+        .webcam => |link| webcam.capture(c, link, &p),
+    };
+    result catch |e| switch (e) {
+        error.Failed => c.fail(p),
+    };
+}
+
+/// Encoded frames to the recorder, if one is attached, each as the encoder gave it: its times
+/// and bytes, in the order it gave them.
+pub const RecorderSink = struct {
+    c: *Capture,
+    /// Frames the encoder gave since the capture started: the next one's number.
+    next: u64 = 0,
+    /// Frames the encoder refused (it was busy) since the capture started.
+    refused: u64 = 0,
+    /// When the encoder took the first frame it hasn't given anything back since, if it's
+    /// holding any: see Capture.encoder_stall_ms.
+    waiting_since: ?u64 = null,
+    keyframes: KeyframeClock = .{},
+
+    /// Encodes a frame, waiting at most `wait` (100ns units) for the encoder to take it. One it
+    /// doesn't take is dropped, and counted in the journal.
+    pub fn encode(s: *RecorderSink, encoder: *Encoder, frame: Frame, wait: u64, p: *Problem) error{Failed}!void {
+        const now = record.qpc100ns();
+        // A recorder's first frame (captured once its recording started) is a keyframe.
+        const first = blk: {
+            s.c.recorder_lock.lock();
+            defer s.c.recorder_lock.unlock();
+            const a = if (s.c.recorder) |*a| a else break :blk false;
+            if (a.first != .waiting or frame.time < a.start) break :blk false;
+            a.first = .{ .from = frame.time };
+            break :blk true;
+        };
+        if (s.keyframes.due(frame.time) or first) try encoder.forceKeyframe(p);
+        if (try encoder.encode(frame, wait, s, p)) {
+            if (s.waiting_since == null) s.waiting_since = now;
+        } else {
+            s.refused += 1;
+            _ = s.c.counts.dropped.fetchAdd(1, .monotonic);
+        }
+    }
+
+    /// Fails if the encoder has stopped giving frames back.
+    pub fn checkEncoder(s: *const RecorderSink, p: *Problem) error{Failed}!void {
+        const since = s.waiting_since orelse return;
+        if (record.qpc100ns() -| since < Capture.encoder_stall_ms * 10_000) return;
+        p.* = .{ .stalled = .{ .what = .encoder, .seconds = Capture.encoder_stall_ms / 1000 } };
+        return error.Failed;
+    }
+
+    /// Everything the encoder holds, out to the recorder, if the window asked
+    /// (Capture.requestDrain). Call when drain_event is set.
+    pub fn drainIfAsked(s: *RecorderSink, encoder: *Encoder, p: *Problem) error{Failed}!void {
+        if (!s.c.drain_requested.load(.acquire)) return;
+        try encoder.drain(s, p);
+        if (0 == win32.SetEvent(s.c.drained_event)) win32.panicWin32("SetEvent(video drained)", win32.GetLastError());
+    }
+
+    pub fn encoded(s: *RecorderSink, e: Encoded, p: *Problem) error{Failed}!void {
+        _ = p;
+        const number = s.next;
+        s.next += 1;
+        s.waiting_since = null;
+        if (e.keyframe) s.keyframes.keyframeOut(e.time);
+        _ = s.c.counts.encoded.fetchAdd(1, .monotonic);
+        s.c.recorder_lock.lock();
+        defer s.c.recorder_lock.unlock();
+        const a = s.c.recorder orelse return;
+        // Shown before its first keyframe (held while it was attached): not its.
+        switch (a.first) {
+            .waiting => return,
+            .from => |from| if (e.time < from) return,
+        }
+        // The frames' times are QPC, 100ns units: the recording's clock.
+        a.source.pushVideo(e.parameter_sets, e.bytes, number, @intCast(e.time), .{ .decode_qpc = @bitCast(e.decode_time), .refused = s.refused }, e.keyframe);
     }
 };
 
@@ -1582,8 +1941,41 @@ fn testEncodedAll(s: *TestEncoderSink) !void {
     }
 }
 
+test "waiting for a capture's drain ends when its thread has exited" {
+    var c: Capture = .{
+        .id = 1,
+        .source = undefined,
+        .hwnd = undefined,
+        .thread = undefined,
+        .gpa = std.testing.allocator,
+        .stop_event = createEvent(true),
+        .exited_event = createEvent(true),
+        .drain_event = createEvent(false),
+        .drained_event = createEvent(false),
+    };
+    defer for ([_]win32.HANDLE{ c.stop_event, c.drain_event, c.drained_event, c.exited_event }) |h| win32.closeHandle(h);
+    // Not live, or no recorder: nothing to drain, nothing to wait for.
+    c.requestDrain();
+    try std.testing.expect(!c.drain_requested.load(.acquire));
+    // Asked while live, the thread then failing: the wait ends at once, not at its deadline.
+    var recorder: record.AudioPoolSource = undefined;
+    c.recorder = .{ .source = &recorder, .start = 0 };
+    c.state = .{ .live = undefined };
+    c.requestDrain();
+    try std.testing.expect(c.drain_requested.load(.acquire));
+    _ = win32.SetEvent(c.exited_event);
+    const start = record.qpc100ns();
+    c.waitDrained(Capture.drainDeadline());
+    try std.testing.expect(record.qpc100ns() - start < Capture.drain_wait_ms * 10_000 / 2);
+    try std.testing.expect(!c.drain_requested.load(.acquire));
+}
+
 const std = @import("std");
 const win32 = @import("win32").everything;
 const mp4 = @import("mp4.zig");
 const novideo = @import("novideo.zig");
 const record = @import("record.zig");
+const bb = @import("bb.zig");
+const wasapi = @import("wasapi.zig");
+const webcam = @import("webcam.zig");
+const wintrace = @import("wintrace");

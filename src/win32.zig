@@ -1131,7 +1131,7 @@ fn startRecording(w: *Window) void {
 /// wasapi.status_msg and give a recorder what they capture.
 const Capture = union(enum) {
     audio: *wasapi.Capture,
-    video: *webcam.Capture,
+    video: *video.Capture,
 
     fn id(c: Capture) u32 {
         return switch (c) {
@@ -1202,7 +1202,7 @@ fn startTrack(w: *Window, c: Capture) void {
 /// Stops recording a capture's track (see requestStop and finishStop).
 fn stopTrack(c: Capture, why: record.AudioPoolSource.CloseReason) void {
     requestStop(c);
-    finishStop(c, webcam.Capture.drainDeadline(), why);
+    finishStop(c, video.Capture.drainDeadline(), why);
 }
 
 /// A webcam's encoder is drained into its track before it stops, so the frames it holds reach
@@ -1229,7 +1229,7 @@ fn finishStop(c: Capture, deadline: u64, why: record.AudioPoolSource.CloseReason
 /// thread has ended (closing the camera takes a few hundred milliseconds): each step when
 /// it's ready, checked on a timer (removingTick), so the window isn't held up meanwhile.
 const Removing = struct {
-    capture: *webcam.Capture,
+    capture: *video.Capture,
     /// For the drain, see Capture.waitDrained.
     deadline: u64,
     /// Its track ended and its thread asked to stop.
@@ -1243,9 +1243,9 @@ const Removing = struct {
     }
 };
 
-fn startRemoving(w: *Window, c: *webcam.Capture) void {
+fn startRemoving(w: *Window, c: *video.Capture) void {
     requestStop(.{ .video = c });
-    w.removing.append(global.gpa, .{ .capture = c, .deadline = webcam.Capture.drainDeadline() }) catch @panic("out of memory");
+    w.removing.append(global.gpa, .{ .capture = c, .deadline = video.Capture.drainDeadline() }) catch @panic("out of memory");
     if (0 == win32.SetTimer(w.hwnd, removing_timer_id, removing_check_ms, null)) win32.panicWin32("SetTimer(removing)", win32.GetLastError());
 }
 
@@ -1270,7 +1270,7 @@ fn removingTick(w: *Window) void {
 fn stopRecording(w: *Window) void {
     const r = w.recording.?;
     for (w.captures.items) |c| requestStop(c);
-    const deadline = webcam.Capture.drainDeadline();
+    const deadline = video.Capture.drainDeadline();
     // Still going: their tracks end with the recording.
     for (w.captures.items) |c| finishStop(c, deadline, .recording_end);
     // Removed webcams still draining into this recording's tracks: those end now too.
@@ -1323,7 +1323,12 @@ fn syncCaptures(w: *Window) void {
                 bb.setSourceMeter(s.id, &c.meter);
             },
             .webcam => {
-                const c = webcam.Capture.create(global.gpa, s.id, s.device.?.id, w.hwnd);
+                const c = video.Capture.create(global.gpa, s.id, .{
+                    .webcam = std.unicode.wtf8ToWtf16LeAllocZ(global.gpa, s.device.?.id) catch |e| switch (e) {
+                        error.OutOfMemory => @panic("out of memory"),
+                        error.InvalidWtf8 => unreachable, // webcam.listDevices made it from UTF-16
+                    },
+                }, w.hwnd);
                 w.captures.appendAssumeCapacity(.{ .video = c });
                 // The capture outlives the source (it's removed after, see Removing).
                 bb.setSourceVideoCounts(s.id, &c.counts);
