@@ -204,6 +204,149 @@ pub fn probe(gpa: std.mem.Allocator, w: *std.Io.Writer, p: *Problem) error{ Writ
     if (count == 0) try w.writeAll("no screens\n");
 }
 
+/// A window someone would pick to record.
+pub const Window = struct {
+    handle: win32.HWND,
+    /// Cut to fit: it's to tell windows apart in a list.
+    title_buf: [256]u16,
+    title_len: usize,
+
+    pub fn title(w: *const Window) []const u16 {
+        return w.title_buf[0..w.title_len];
+    }
+
+    /// Calls `each` with the context and each window (only valid during the call), the front one
+    /// first. Not an iterator: going from one window to the next can loop forever or reach a
+    /// closed one, as other programs open and close theirs.
+    pub fn forEach(comptime E: type, p: *Problem, context: anytype, comptime each: fn (@TypeOf(context), *const Window) E!void) (E || error{Failed})!void {
+        const State = struct {
+            p: *Problem,
+            context: @TypeOf(context),
+            result: (E || error{Failed})!void = {},
+
+            fn onWindow(handle: win32.HWND, lparam: win32.LPARAM) callconv(.winapi) win32.BOOL {
+                const state: *@This() = @ptrFromInt(@as(usize, @bitCast(lparam)));
+                state.result = state.visit(handle);
+                return if (state.result) |_| 1 else |_| 0;
+            }
+
+            fn visit(state: *@This(), handle: win32.HWND) (E || error{Failed})!void {
+                const window = try read(handle, state.p) orelse return;
+                try each(state.context, &window);
+            }
+        };
+        var state: State = .{ .p = p, .context = context };
+        const ok = win32.EnumWindows(State.onWindow, @bitCast(@intFromPtr(&state)));
+        try state.result;
+        if (0 == ok) try checkWin32(p, win32.GetLastError(), listing);
+    }
+
+    const listing = "Listing the windows";
+
+    /// Null if it's not one to pick, or has closed.
+    fn read(handle: win32.HWND, p: *Problem) error{Failed}!?Window {
+        if (0 == win32.IsWindowVisible(handle) or handle == win32.GetShellWindow()) return null;
+        const style: win32.WINDOW_EX_STYLE = @bitCast(win32.GetWindowLongW(handle, win32.GWL_EXSTYLE));
+        // Its app wants it in the taskbar, whatever else it is.
+        if (style.APPWINDOW == 0 and (style.TOOLWINDOW == 1 or win32.GetWindow(handle, win32.GW_OWNER) != null)) return null;
+        var window: Window = .{ .handle = handle, .title_buf = undefined, .title_len = 0 };
+        // Unlike GetWindowText, doesn't wait for a window that's hung.
+        window.title_len = @intCast(win32.InternalGetWindowText(handle, @ptrCast(&window.title_buf), window.title_buf.len));
+        if (window.title_len == 0) return null;
+        // Visible, but not shown: on another virtual desktop, or a suspended app's.
+        var cloaked: u32 = 0;
+        {
+            const hr = win32.DwmGetWindowAttribute(handle, win32.DWMWA_CLOAKED, &cloaked, @sizeOf(u32));
+            if (hr == win32.E_HANDLE) return null;
+            try check(p, hr, listing);
+        }
+        if (cloaked != 0) return null;
+        var affinity: u32 = undefined;
+        if (0 == win32.GetWindowDisplayAffinity(handle, &affinity)) switch (win32.GetLastError()) {
+            .ERROR_INVALID_WINDOW_HANDLE => return null,
+            else => |err| try checkWin32(p, err, listing),
+        };
+        // Excluded from capture.
+        if (affinity != @backingInt(win32.WDA_NONE)) return null;
+        return window;
+    }
+};
+
+test Window {
+    const Test = struct {
+        title: [:0]const u16,
+        ex_style: win32.WINDOW_EX_STYLE = .{},
+        visible: bool = true,
+        excluded: bool = false,
+        listed: bool = false,
+
+        const cases = [_]@This(){
+            .{ .title = win32.L("Plain"), .listed = true },
+            .{ .title = &@as([300:0]u16, @splat('x')), .listed = true },
+            .{ .title = win32.L("") },
+            .{ .title = win32.L("Hidden"), .visible = false },
+            .{ .title = win32.L("Tool"), .ex_style = .{ .TOOLWINDOW = 1 } },
+            .{ .title = win32.L("Excluded"), .excluded = true },
+        };
+    };
+    const cases = Test.cases;
+    var windows: [cases.len]win32.HWND = undefined;
+    for (&windows, cases) |*window, case| {
+        var ex_style = case.ex_style;
+        // Never in front or in the taskbar, and off the screen.
+        ex_style.NOACTIVATE = 1;
+        window.* = win32.CreateWindowExW(ex_style, win32.L("Static"), case.title, .{ .POPUP = 1, .VISIBLE = @intFromBool(case.visible) }, -32000, -32000, 10, 10, null, null, null, null) orelse
+            win32.panicWin32("CreateWindowEx(test)", win32.GetLastError());
+        if (case.excluded and 0 == win32.SetWindowDisplayAffinity(window.*, win32.WDA_EXCLUDEFROMCAPTURE)) win32.panicWin32("SetWindowDisplayAffinity", win32.GetLastError());
+    }
+    defer for (windows) |window| if (0 == win32.DestroyWindow(window)) win32.panicWin32("DestroyWindow(test)", win32.GetLastError());
+
+    const Seen = struct {
+        windows: *const [Test.cases.len]win32.HWND,
+        count: [Test.cases.len]u32 = @splat(0),
+
+        fn each(seen: *@This(), w: *const Window) error{TestUnexpectedResult}!void {
+            const i = std.mem.findScalar(win32.HWND, seen.windows, w.handle) orelse return;
+            seen.count[i] += 1;
+            const full = Test.cases[i].title;
+            try std.testing.expect(std.mem.eql(u16, full[0..@min(full.len, w.title_buf.len - 1)], w.title()));
+        }
+    };
+    var seen: Seen = .{ .windows = &windows };
+    var p: Problem = undefined;
+    errdefer std.debug.print("{f}\n", .{p});
+    try Window.forEach(error{TestUnexpectedResult}, &p, &seen, Seen.each);
+    for (cases, seen.count) |case, count| try std.testing.expectEqual(@intFromBool(case.listed), count);
+
+    // `each` can stop it.
+    const Stop = struct {
+        fn each(calls: *u32, _: *const Window) error{Enough}!void {
+            calls.* += 1;
+            return error.Enough;
+        }
+    };
+    var calls: u32 = 0;
+    try std.testing.expectError(error.Enough, Window.forEach(error{Enough}, &p, &calls, Stop.each));
+    try std.testing.expectEqual(1, calls);
+}
+
+/// Writes the windows that can be picked. For `blackbox windows`.
+pub fn probeWindows(w: *std.Io.Writer, p: *Problem) error{ WriteFailed, Failed }!void {
+    const Lines = struct {
+        w: *std.Io.Writer,
+        count: u32 = 0,
+
+        fn each(lines: *@This(), window: *const Window) error{WriteFailed}!void {
+            lines.count += 1;
+            const note = if (win32.IsIconic(window.handle) != 0) " (minimized)" else "";
+            try lines.w.print("{f}{s}\n", .{ std.unicode.fmtUtf16Le(window.title()), note });
+        }
+    };
+    var lines: Lines = .{ .w = w };
+    try Window.forEach(error{WriteFailed}, p, &lines, Lines.each);
+    if (lines.count == 0) try w.writeAll("no windows\n");
+}
+
 fn checkWin32(p: *Problem, err: win32.WIN32_ERROR, what: []const u8) error{Failed}!void {
     if (err == .NO_ERROR) return;
     // HRESULT_FROM_WIN32

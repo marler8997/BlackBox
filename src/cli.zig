@@ -11,6 +11,7 @@ const usage =
     \\  blackbox webcams          list the webcams, the formats each delivers, and the H.264
     \\                            encoders that could record them.
     \\  blackbox screens          list the screens, and the GPU that drives each.
+    \\  blackbox windows          list the windows that can be picked to record.
     \\
 ;
 
@@ -79,6 +80,13 @@ fn run(init: std.process.Init.Minimal) !u8 {
             return 1;
         }
         return screens(gpa, io);
+    }
+    if (std.mem.eql(u8, command, "windows")) {
+        if (args.next() != null) {
+            try print(io, .stderr(), "blackbox windows takes no arguments\n\n" ++ usage, .{});
+            return 1;
+        }
+        return windows(io);
     }
     try print(io, .stderr(), "blackbox: unknown command '{s}'\n\n" ++ usage, .{command});
     return 1;
@@ -165,6 +173,26 @@ fn screens(gpa: std.mem.Allocator, io: std.Io) !u8 {
         error.Failed => {
             file_writer.interface.flush() catch return file_writer.err.?;
             try print(io, .stderr(), "blackbox screens: {f}\n", .{p});
+            return 1;
+        },
+    };
+    file_writer.interface.flush() catch return file_writer.err.?;
+    return 0;
+}
+
+fn windows(io: std.Io) !u8 {
+    if (native_os != .windows) {
+        try print(io, .stderr(), "blackbox windows: only on Windows for now\n", .{});
+        return 1;
+    }
+    var buf: [1024]u8 = undefined;
+    var file_writer = std.Io.File.stdout().writerStreaming(io, &buf);
+    var p: video.Problem = undefined;
+    screen.probeWindows(&file_writer.interface, &p) catch |err| switch (err) {
+        error.WriteFailed => return file_writer.err.?,
+        error.Failed => {
+            file_writer.interface.flush() catch return file_writer.err.?;
+            try print(io, .stderr(), "blackbox windows: {f}\n", .{p});
             return 1;
         },
     };
