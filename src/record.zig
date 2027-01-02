@@ -361,7 +361,7 @@ pub const FileProblem = struct {
             .bad_stream => "The video encoder's output isn't H.264 the recording can store",
             .bad_sps => "The video encoder's parameter set (SPS) can't be read",
             .out_of_order => "The video encoder gave a frame decoded no later than the one before it",
-            .no_keyframe => "The webcam recorded no keyframe, so no video: its file was removed",
+            .no_keyframe => "The video had no keyframe, so its file was removed",
             .bad_timing => "The video encoder gave a frame shown minutes from when it's decoded",
             _ => "The video couldn't be stored",
         };
@@ -507,6 +507,8 @@ pub const Recording = struct {
     // The window's thread only.
     /// Tracks added, for unique file names and adding each source once.
     added: std.ArrayList(Added) = .empty,
+    /// Not the source's id: a source has another track each time its capture starts.
+    next_track_id: u32 = 1,
 
     // The writer only.
     /// The journal file being written.
@@ -530,7 +532,7 @@ pub const Recording = struct {
 
     /// A failure (fail) or a problem (warn), see failure.
     pub const Failure = struct {
-        /// The track's source, or 0 for the recording as a whole.
+        /// The track (see sourceOf), or 0 for the recording as a whole.
         id: u32,
         problem: Problem,
         /// The track, or (id 0) the recording, stopped. Otherwise it's carrying on.
@@ -550,7 +552,8 @@ pub const Recording = struct {
 
     /// A track added to the recording: its file, and what it was recorded from.
     const Added = struct {
-        /// The source recording to the file now, or last.
+        /// The source recording to the file now, or last, and its track.
+        source_id: u32,
         id: u32,
         file_name: []const u8,
         device_id: []const u8,
@@ -661,8 +664,10 @@ pub const Recording = struct {
 
     /// From the window's thread: a writer for a source's track, or null if the source was
     /// already added to this recording (each is recorded once), or its ring couldn't be had.
-    pub fn addTrack(r: *Recording, id: u32, info: TrackInfo) ?*AudioPoolSource {
-        for (r.added.items) |a| if (a.id == id and !a.closed) return null;
+    pub fn addTrack(r: *Recording, source_id: u32, info: TrackInfo) ?*AudioPoolSource {
+        for (r.added.items) |a| if (a.source_id == source_id and !a.closed) return null;
+        const id = r.next_track_id;
+        r.next_track_id += 1;
         r.reserveFailures();
         const gpa = r.allocator();
         const format: Added.Format = switch (info.media) {
@@ -673,6 +678,7 @@ pub const Recording = struct {
         // on, with silence (audio) or no frames (video) for the time it was gone.
         const file_name = for (r.added.items) |*a| {
             if (a.closed and std.mem.eql(u8, a.device_id, info.device_id) and std.meta.eql(a.format, format)) {
+                a.source_id = source_id;
                 a.id = id;
                 a.closed = false;
                 break a.file_name;
@@ -683,6 +689,7 @@ pub const Recording = struct {
                 .video => ".mp4",
             });
             r.added.append(gpa, .{
+                .source_id = source_id,
                 .id = id,
                 .file_name = name,
                 .device_id = gpa.dupe(u8, info.device_id) catch @panic("out of memory"),
@@ -765,6 +772,14 @@ pub const Recording = struct {
             for (r.added.items) |a| if (a.id == f.id) try w.print("{s}: ", .{a.file_name});
             try w.print("{f}", .{f});
         }
+    }
+
+    /// From the window's thread: which source a track records, or last did. Null if its file has
+    /// another track now.
+    pub fn sourceOf(r: *const Recording, track_id: u32) ?u32 {
+        return for (r.added.items) |a| {
+            if (a.id == track_id) break a.source_id;
+        } else null;
     }
 
     pub fn setShown(r: *Recording, index: usize) void {
@@ -4285,7 +4300,7 @@ fn expectSimEvents(gpa: std.mem.Allocator, dir: [:0]const u16) !void {
         "00:00:08.000  Mic B.flac: Removed",
         "00:00:08.000  Output.flac: Removed",
         "00:00:07.419  Output.flac: Windows said a packet's time was wrong (2 times in 0.37 s)",
-        "  Cam (3).mp4: The webcam recorded no keyframe, so no video: its file was removed",
+        "  Cam (3).mp4: The video had no keyframe, so its file was removed",
         "  Recording stopped",
     };
     var lines = std.mem.splitScalar(u8, log, '\n');
@@ -4739,6 +4754,7 @@ test "what went wrong with a recording is told together, but not what was alread
     const r = testRecording(win32.L("unused"), false);
     const gpa = r.allocator();
     for ([_][]const u8{ "Mic.flac", "Cam.mp4" }, 1..) |name, id| r.added.append(gpa, .{
+        .source_id = @intCast(id),
         .id = @intCast(id),
         .file_name = name,
         .device_id = "",
@@ -5093,6 +5109,32 @@ test "a recording starts and stops, or says why it couldn't start" {
     }
     // Its journal and lock are gone.
     if (0 == win32.RemoveDirectoryW(dir)) win32.panicWin32("RemoveDirectory(test)", win32.GetLastError());
+}
+
+test "a source that changes its format goes on in another file, and back in its first" {
+    global_gpa = std.testing.allocator;
+    var root_buf: PathBuf = undefined;
+    const root = testTempDir(&root_buf);
+    defer removeTestDir(root);
+    const hwnd = win32.CreateWindowExW(.{}, win32.L("Static"), null, .{}, 0, 0, 0, 0, win32.HWND_MESSAGE, null, null, null) orelse
+        win32.panicWin32("CreateWindowEx(test)", win32.GetLastError());
+    defer if (0 == win32.DestroyWindow(hwnd)) win32.panicWin32("DestroyWindow(test)", win32.GetLastError());
+
+    const r = Recording.create(hwnd, root).ok;
+    const source_id = 7;
+    for ([_]struct { u32, []const u8 }{ .{ 48000, "Mic.flac" }, .{ 44100, "Mic (2).flac" }, .{ 48000, "Mic.flac" } }) |case| {
+        const rate, const file_name = case;
+        const track = r.addTrack(source_id, .{
+            .media = .{ .audio = .{ .input = .{ .sample = .i16, .channels = 1, .rate = rate, .block_align = 2 }, .device_format = null, .raw = false } },
+            .device_id = "mic",
+            .device_name = "Mic",
+        }).?;
+        try std.testing.expectEqualStrings(file_name, track.file_name);
+        try std.testing.expectEqual(source_id, r.sourceOf(track.id));
+        track.push(null, 480, 0, qpc100ns(), .{});
+        track.close(.removed);
+    }
+    try finishTestRecording(r, hwnd);
 }
 
 /// Stops it once its tracks are closed, and waits for its files.

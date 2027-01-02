@@ -5,6 +5,8 @@ const Size = struct { width: u32, height: u32 };
 /// A monitor that's on: what listing them gives. The rest takes more calls, so it's asked for.
 pub const Monitor = struct {
     handle: win32.HMONITOR,
+    /// The "main display" of Windows' settings.
+    main: bool,
     gpu: video.Gpu.Id,
     /// Like "\\.\DISPLAY1".
     gdi_name_buf: [32]u16,
@@ -68,6 +70,8 @@ pub const Monitor = struct {
                 try check(p, adapter.IDXGIAdapter.GetDesc(&adapter_desc), listing);
                 return .{
                     .handle = desc.Monitor.?,
+                    // Windows places the others around it.
+                    .main = desc.DesktopCoordinates.left == 0 and desc.DesktopCoordinates.top == 0,
                     .gpu = .{ .luid = adapter_desc.AdapterLuid, .vendor = adapter_desc.VendorId },
                     .gdi_name_buf = desc.DeviceName,
                     .id_buf = try readId(&desc.DeviceName, p),
@@ -163,6 +167,24 @@ pub const Monitor = struct {
         return error.Failed;
     }
 };
+
+test Monitor {
+    var p: Problem = undefined;
+    errdefer std.debug.print("{f}\n", .{p});
+    var it: Monitor.Iterator = try .init(&p);
+    defer it.deinit();
+    var count: u32 = 0;
+    var main_count: u32 = 0;
+    while (try it.next(&p)) |m| {
+        count += 1;
+        if (m.main) main_count += 1;
+        _ = try m.details(std.testing.allocator, &p);
+        try std.testing.expectEqual(m.handle, (try Monitor.find(m.id(), &p)).handle);
+    }
+    // No desktop, as when run by a service.
+    if (count == 0) return error.SkipZigTest;
+    try std.testing.expectEqual(1, main_count);
+}
 
 /// Writes the monitors, and the GPU that drives each. For `blackbox screens`.
 pub fn probe(gpa: std.mem.Allocator, w: *std.Io.Writer, p: *Problem) error{ WriteFailed, Failed }!void {

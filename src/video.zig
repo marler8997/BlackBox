@@ -379,6 +379,7 @@ pub const Problem = union(enum) {
     no_gpu_encoder,
     /// The monitor isn't there, or not any more.
     screen_gone,
+    /// Its encoder can't take the new size: another capture of it can (see Capture.screenResized).
     screen_resized,
     /// The encoder didn't start for a screen this size (most take up to 4096x4096).
     screen_encoder: struct { width: u32, height: u32, call: Call },
@@ -418,7 +419,7 @@ pub const Problem = union(enum) {
             .no_encoder => try w.writeAll("No H.264 encoder found"),
             .no_gpu_encoder => try w.writeAll("Recording a screen needs a GPU with an H.264 encoder, and there's none"),
             .screen_gone => try w.writeAll("The screen was disconnected"),
-            .screen_resized => try w.writeAll("The screen changed its resolution; remove it and add it again"),
+            .screen_resized => try w.writeAll("The screen changed its resolution"),
             .screen_encoder => |s| try w.print("The GPU's H.264 encoder can't record a {d}x{d} screen: {s} failed, error 0x{X:0>8}", .{ s.width, s.height, s.call.what, @as(u32, @bitCast(s.call.hr)) }),
             .screen_no_picture => |seconds| try w.print("Windows gave no picture of the screen for {d} seconds", .{seconds}),
             .no_format => |s| try w.print("The webcam has no format up to {d}x{d} to record", .{ s.width, s.height }),
@@ -612,6 +613,10 @@ pub const Encoder = struct {
 
     const Async = struct {
         events: *win32.IMFMediaEventGenerator,
+        /// Where its callbacks run, if it lets us choose. NVIDIA's encoder shuts down without
+        /// waiting for its last callback, which crashes if the encoder is released first: see
+        /// waitForWork.
+        work_queue: ?u32,
         /// For encode's wait.
         timer: WaitableMsTimer,
         /// Inputs it asked for and hasn't had.
@@ -693,12 +698,14 @@ pub const Encoder = struct {
             try check(p, attrs.?.SetUINT32(&win32.MF_TRANSFORM_ASYNC_UNLOCK, 1), "Unlocking the encoder");
             var events: *win32.IMFMediaEventGenerator = undefined;
             try check(p, e.transform.IUnknown.QueryInterface(win32.IID_IMFMediaEventGenerator, @ptrCast(&events)), "Getting the encoder's events");
-            e.mode = .{ .async = .{ .events = events, .timer = .init() } };
+            errdefer _ = events.IUnknown.Release();
+            e.mode = .{ .async = .{ .events = events, .work_queue = try setWorkQueue(e.transform, p), .timer = .init() } };
         }
         errdefer switch (e.mode) {
             .sync => {},
             .async => |a| {
                 a.timer.deinit();
+                if (a.work_queue) |q| unlockWorkQueue(q);
                 _ = a.events.IUnknown.Release();
             },
         };
@@ -713,6 +720,27 @@ pub const Encoder = struct {
             try check(p, e.transform.ProcessMessage(win32.MFT_MESSAGE_SET_D3D_MANAGER, @intFromPtr(gpu.*.?.manager)), "Giving the encoder the GPU");
         }
         return e;
+    }
+
+    /// Has the encoder run its callbacks on a queue of its own, one at a time; null if it
+    /// doesn't take one.
+    fn setWorkQueue(transform: *win32.IMFTransform, p: *Problem) error{Failed}!?u32 {
+        const setting = "Giving the encoder a work queue";
+        var client: *win32.IMFRealTimeClientEx = undefined;
+        const hr = transform.IUnknown.QueryInterface(win32.IID_IMFRealTimeClientEx, @ptrCast(&client));
+        if (hr == win32.E_NOINTERFACE) return null;
+        try check(p, hr, setting);
+        defer _ = client.IUnknown.Release();
+        var queue: u32 = undefined;
+        try check(p, win32.MFAllocateSerialWorkQueue(win32.MFASYNC_CALLBACK_QUEUE_MULTITHREADED, &queue), setting);
+        errdefer unlockWorkQueue(queue);
+        const set_hr = client.SetWorkQueueEx(queue, 0);
+        if (set_hr == win32.E_NOTIMPL) {
+            unlockWorkQueue(queue);
+            return null;
+        }
+        try check(p, set_hr, setting);
+        return queue;
     }
 
     /// Sets the encoder up for frames of `format`, and starts it.
@@ -846,6 +874,16 @@ pub const Encoder = struct {
 
     pub fn destroy(e: *Encoder) void {
         _ = e.transform.ProcessMessage(win32.MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        // Async encoders hold a reference to themselves until shut down: their activate does
+        // it, whether or not the encoder itself has IMFShutdown.
+        _ = e.activate.ShutdownObject();
+        switch (e.mode) {
+            .sync => {},
+            .async => |a| if (a.work_queue) |q| {
+                waitForWork(q);
+                unlockWorkQueue(q);
+            },
+        }
         _ = e.codec.IUnknown.Release();
         e.releaseOwnOutput();
         switch (e.mode) {
@@ -856,9 +894,6 @@ pub const Encoder = struct {
             },
         }
         _ = e.transform.IUnknown.Release();
-        // Async encoders hold a reference to themselves until shut down: their activate does
-        // it, whether or not the encoder itself has IMFShutdown.
-        _ = e.activate.ShutdownObject();
         _ = e.activate.IUnknown.Release();
         e.* = undefined;
     }
@@ -1177,6 +1212,7 @@ pub const Capture = struct {
             message: bb.Message,
             /// See Problem.unavailable.
             unavailable: bool,
+            screen_resized: bool,
         },
     };
 
@@ -1266,6 +1302,13 @@ pub const Capture = struct {
         return c.state == .live;
     }
 
+    /// Whether it failed only because its screen changed its resolution.
+    pub fn screenResized(c: *Capture) bool {
+        c.state_lock.lock();
+        defer c.state_lock.unlock();
+        return c.state == .failed and c.state.failed.screen_resized;
+    }
+
     /// What its files show while there's no video from it. Once it's been live (made before,
     /// and not changed after, even if it fails).
     pub fn noVideo(c: *Capture) []const u8 {
@@ -1351,7 +1394,7 @@ pub const Capture = struct {
     }
 
     fn fail(c: *Capture, p: Problem) void {
-        c.setState(.{ .failed = .{ .message = .init("{f}", .{p}), .unavailable = p.unavailable() } });
+        c.setState(.{ .failed = .{ .message = .init("{f}", .{p}), .unavailable = p.unavailable(), .screen_resized = p == .screen_resized } });
     }
 };
 
@@ -1365,6 +1408,72 @@ fn signaled(event: win32.HANDLE) bool {
 }
 
 /// A Win32 event, manual-reset or auto-reset, not set.
+/// Waits until everything already in a serial work queue has run.
+fn waitForWork(queue: u32) void {
+    var last: LastWork = .{ .released = createEvent(true) };
+    defer win32.closeHandle(last.released);
+    const hr = win32.MFPutWorkItem2(queue, 0, &last.iface, null);
+    if (hr.failed) win32.panicHresult("MFPutWorkItem2", hr);
+    _ = LastWork.release(&last.iface.IUnknown);
+    const result = win32.WaitForSingleObject(last.released, win32.INFINITE);
+    if (result != win32.WAIT_OBJECT_0) std.debug.panic("waiting for a work queue: {d}, error {d}", .{ @backingInt(result), @backingInt(win32.GetLastError()) });
+}
+
+/// A work item that does nothing. The queue releases it once it has run.
+const LastWork = struct {
+    iface: win32.IMFAsyncCallback = .{ .vtable = &vtable },
+    refs: std.atomic.Value(u32) = .init(1),
+    released: win32.HANDLE,
+
+    const vtable: win32.IMFAsyncCallback.VTable = .{
+        .base = .{ .QueryInterface = queryInterface, .AddRef = addRef, .Release = release },
+        .GetParameters = getParameters,
+        .Invoke = invoke,
+    };
+
+    fn of(self: *const win32.IUnknown) *LastWork {
+        return @constCast(@as(*const LastWork, @alignCast(@fieldParentPtr("iface", @as(*const win32.IMFAsyncCallback, @ptrCast(self))))));
+    }
+
+    fn queryInterface(self: *const win32.IUnknown, riid: *const win32.Guid, out: **anyopaque) callconv(.winapi) win32.HRESULT {
+        if (std.mem.eql(u8, &riid.Bytes, &win32.IID_IUnknown.Bytes) or std.mem.eql(u8, &riid.Bytes, &win32.IID_IMFAsyncCallback.Bytes)) {
+            _ = addRef(self);
+            out.* = &of(self).iface;
+            return win32.S_OK;
+        }
+        // COM's rule: no interface, null.
+        @as(*?*anyopaque, @ptrCast(out)).* = null;
+        return win32.E_NOINTERFACE;
+    }
+
+    fn addRef(self: *const win32.IUnknown) callconv(.winapi) u32 {
+        return of(self).refs.fetchAdd(1, .monotonic) + 1;
+    }
+
+    fn release(self: *const win32.IUnknown) callconv(.winapi) u32 {
+        const last = of(self);
+        // Read first: without the last reference, it may be gone.
+        const released = last.released;
+        const left = last.refs.fetchSub(1, .acq_rel) - 1;
+        if (left == 0 and win32.SetEvent(released) == 0) std.debug.panic("SetEvent: error {d}", .{@backingInt(win32.GetLastError())});
+        return left;
+    }
+
+    fn getParameters(_: *const win32.IMFAsyncCallback, _: ?*u32, _: ?*u32) callconv(.winapi) win32.HRESULT {
+        // Media Foundation's defaults.
+        return win32.E_NOTIMPL;
+    }
+
+    fn invoke(_: *const win32.IMFAsyncCallback, _: ?*win32.IMFAsyncResult) callconv(.winapi) win32.HRESULT {
+        return win32.S_OK;
+    }
+};
+
+fn unlockWorkQueue(queue: u32) void {
+    const hr = win32.MFUnlockWorkQueue(queue);
+    if (hr.failed) win32.panicHresult("MFUnlockWorkQueue", hr);
+}
+
 pub fn createEvent(manual_reset: bool) win32.HANDLE {
     return win32.CreateEventW(null, @intFromBool(manual_reset), 0, null) orelse win32.panicWin32("CreateEvent", win32.GetLastError());
 }
@@ -1696,6 +1805,31 @@ test "the encoders give back every frame they take, at its time, make keyframes 
         try e.drain(&sink, &p);
         try std.testing.expect(!e.isDraining());
         try testEncodedAll(&sink);
+    }
+}
+
+test "an encoder can be destroyed while it's encoding" {
+    {
+        const hr = win32.CoInitializeEx(null, win32.COINIT_MULTITHREADED);
+        if (hr.failed) return error.SkipZigTest;
+    }
+    defer win32.CoUninitialize();
+    if (win32.MFStartup(win32.MF_VERSION, win32.MFSTARTUP_FULL).failed) return error.SkipZigTest;
+    defer mfShutdown();
+    var p: Problem = undefined;
+    errdefer std.debug.print("problem: {f}\n", .{p});
+    const f: VideoFormat = .{ .subtype = win32.MFVideoFormat_NV12, .width = 640, .height = 480, .fps_num = 30, .fps_den = 1 };
+    const sample = try testNv12Frame(f, 0, 0);
+    defer _ = sample.IUnknown.Release();
+    // Released without waiting for its last callback, NVIDIA's crashed within these 20.
+    for (0..20) |_| {
+        var gpu: ?Gpu = null;
+        defer if (gpu) |*g| g.deinit();
+        var e = Encoder.create(null, &gpu, &p) catch |err| return if (p == .no_encoder) error.SkipZigTest else err;
+        defer e.destroy();
+        try e.start(f, &p);
+        var sink: TestEncoderSink = .{};
+        for (0..3) |n| try std.testing.expect(try e.encode(.{ .sample = sample, .time = @intCast(n * 333_333) }, novideo_wait_ms * 10_000, &sink, &p));
     }
 }
 

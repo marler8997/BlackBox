@@ -110,15 +110,6 @@ pub const SourceKind = enum {
         };
     }
 
-    /// Whether adding one first asks which device.
-    fn hasDevice(k: SourceKind) bool {
-        return switch (k) {
-            .microphone, .system_audio, .webcam => true,
-            // TODO: pick which screen/window.
-            .screen => false,
-        };
-    }
-
     /// Shown in a device menu that has none.
     fn noDevices(k: SourceKind) []const u8 {
         return switch (k) {
@@ -129,14 +120,14 @@ pub const SourceKind = enum {
         };
     }
 
-    fn title(k: SourceKind) []const u8 {
+    /// Tags its default device in a device menu.
+    fn defaultNote(k: SourceKind) []const u8 {
         return switch (k) {
-            .screen => "Screen",
-            .system_audio => "System Audio",
-            .webcam => "Webcam",
-            .microphone => "Microphone",
+            .screen => "Main",
+            .system_audio, .webcam, .microphone => "Default",
         };
     }
+
     fn icon(k: SourceKind) Icon {
         return switch (k) {
             .screen => .screen,
@@ -153,14 +144,6 @@ pub const SourceKind = enum {
             .system_audio => "Add System Audio",
             .webcam => "Add Webcam",
             .microphone => "Add Microphone",
-        };
-    }
-
-    /// Not recordable yet: its add button opens a menu saying so, see Menu.todo.
-    fn todo(k: SourceKind) ?[]const u8 {
-        return switch (k) {
-            .screen => "TODO: implement screen recording",
-            .webcam, .system_audio, .microphone => null,
         };
     }
 };
@@ -190,8 +173,6 @@ pub const Menu = union(enum) {
     track: u32,
     /// The devices to add a source of this kind from, see takeDeviceListRequest.
     devices: SourceKind,
-    /// This kind can't be recorded yet (SourceKind.todo).
-    todo: SourceKind,
 };
 
 /// Something to capture from, as the platform lists it. Both strings are allocated with the
@@ -205,7 +186,7 @@ pub const Device = struct {
     format: ?AudioFormat,
     /// What it physically is, if the platform knows: its icon.
     form: ?Form = null,
-    /// The system's default device of its kind.
+    /// The system's default device of its kind, or its main screen.
     default: bool = false,
 
     pub const Form = enum {
@@ -317,9 +298,7 @@ fn trackRows(src: *const Source, buf: *[std.enums.values(TrackRow).len]TrackRow)
         // don't apply right now are disabled.
         const applies = switch (row) {
             .name, .remove, .captured_as, .buffer => true,
-            // A webcam's device has no audio format.
-            .device_format => src.kind.hasDevice() and !src.kind.isVideo(),
-            .effects, .clips => !src.kind.isVideo(),
+            .device_format, .effects, .clips => !src.kind.isVideo(),
             .encoder, .gpu, .bitrate, .frames => src.kind.isVideo(),
             .camera_format => src.kind == .webcam,
         };
@@ -348,8 +327,7 @@ pub const Source = struct {
     kind: SourceKind,
     /// Unique for the life of the program; the platform matches its captures to sources by it.
     id: u32,
-    /// Which one, for kinds that have devices (SourceKind.hasDevice).
-    device: ?Device,
+    device: Device,
     status: SourceStatus = .starting,
     /// Owned by the platform's capture, see setSourceMeter.
     meter: ?*const Meter = null,
@@ -370,12 +348,11 @@ pub const Source = struct {
 
     /// What the user knows it as.
     pub fn name(s: *const Source) []const u8 {
-        return if (s.device) |d| d.name else s.kind.title();
+        return s.device.name;
     }
 
-    /// Its device's icon (what the device is), else its kind's.
     fn icon(s: *const Source) Icon {
-        return if (s.device) |*d| d.icon(s.kind) else s.kind.icon();
+        return s.device.icon(s.kind);
     }
 
     /// Times it clipped since the user last cleared the warning. Sticky, so a clip isn't
@@ -688,7 +665,7 @@ pub fn init(allocator: std.mem.Allocator) void {
 pub fn deinit() void {
     _ = closeMenu();
     state.devices.deinit(gpa);
-    for (state.sources.items) |s| if (s.device) |d| d.deinit();
+    for (state.sources.items) |s| s.device.deinit();
     state.sources.deinit(gpa);
     state = undefined;
 }
@@ -752,14 +729,12 @@ pub fn onMouseUp(x: i32, y: i32) bool {
     switch (target) {
         .none => unreachable,
         .button => return primaryAction(),
-        .add => |kind| if (kind.todo() != null) {
-            state.menu = .{ .todo = kind };
-        } else if (kind.hasDevice()) {
+        .add => |kind| {
             // Which device first.
             state.menu = .{ .devices = kind };
             state.menu_mouse = null;
             state.device_list_requested = kind;
-        } else addSource(kind, null),
+        },
         .more_button => state.menu = .more,
         .pin_button => state.settings.always_on_top = !state.settings.always_on_top,
         .collapse_button => state.settings.collapsed = !state.settings.collapsed,
@@ -776,7 +751,7 @@ pub fn onMouseUp(x: i32, y: i32) bool {
 
 fn removeSource(id: u32) void {
     for (state.sources.items, 0..) |s, i| if (s.id == id) {
-        if (s.device) |d| d.deinit();
+        s.device.deinit();
         _ = state.sources.orderedRemove(i);
         return;
     };
@@ -784,7 +759,7 @@ fn removeSource(id: u32) void {
 }
 
 /// Takes ownership of `device`.
-fn addSource(kind: SourceKind, device: ?Device) void {
+fn addSource(kind: SourceKind, device: Device) void {
     state.sources.append(gpa, .{ .kind = kind, .id = state.next_source_id, .device = device }) catch @panic("out of memory");
     state.next_source_id += 1;
 }
@@ -1084,7 +1059,7 @@ pub fn menuAnimating() bool {
     if (state.device_levels != null) return true;
     const id = switch (state.menu orelse return false) {
         .track => |id| id,
-        .devices, .todo, .more => return false,
+        .devices, .more => return false,
     };
     const src = findSource(id) orelse return false;
     return src.video_counts != null and src.status == .live;
@@ -1097,7 +1072,7 @@ pub fn menuChanged() bool {
     if (state.device_levels != null) return true;
     const id = switch (state.menu orelse return false) {
         .track => |id| id,
-        .devices, .todo, .more => return false,
+        .devices, .more => return false,
     };
     const src = findSource(id) orelse return false;
     return !std.meta.eql(src.frameCounts(), state.track_menu_frames);
@@ -1127,13 +1102,13 @@ pub fn menuRect(dpi: u32, measure: anytype) Rect {
     const w = state.menu_w;
     const h = @as(i32, @intCast(menuRowCount(menu))) * state.menu_row_h;
     const anchor = switch (menu) {
-        .devices, .todo => |kind| state.add_buttons[@intFromEnum(kind)],
+        .devices => |kind| state.add_buttons[@intFromEnum(kind)],
         .more => state.more_button,
         .track => |id| findSource(id).?.track_button,
     };
     const top = anchor.bottom + s.px(4);
     const left = switch (menu) {
-        .devices, .todo, .track => anchor.left,
+        .devices, .track => anchor.left,
         // At the right edge.
         .more => anchor.right - w,
     };
@@ -1247,7 +1222,6 @@ fn formatText(format: ?AudioFormat) MenuText {
 
 fn menuRowCount(menu: Menu) usize {
     return switch (menu) {
-        .todo => 1,
         .more => std.enums.values(MoreItem).len,
         .track => |id| blk: {
             var buf: [std.enums.values(TrackRow).len]TrackRow = undefined;
@@ -1260,7 +1234,6 @@ fn menuRowCount(menu: Menu) usize {
 
 fn menuRow(menu: Menu, i: usize) MenuRow {
     switch (menu) {
-        .todo => |kind| return .{ .item = null, .text = .{ .static = kind.todo().? }, .icon = kind.icon() },
         .more => {
             const item = std.enums.values(MoreItem)[i];
             return .{
@@ -1282,7 +1255,7 @@ fn menuRow(menu: Menu, i: usize) MenuRow {
             };
             return switch (rows[i]) {
                 .name => .{ .item = null, .text = .{ .static = src.name() }, .icon = src.icon(), .divider_below = last_info },
-                .device_format => .{ .item = null, .text = formatText(src.device.?.format), .divider_below = last_info },
+                .device_format => .{ .item = null, .text = formatText(src.device.format), .divider_below = last_info },
                 .captured_as => .{ .item = null, .text = switch (src.status) {
                     .live => |live| switch (live) {
                         .audio => |a| .{ .captured_as = a.format.capturedAsText() },
@@ -1350,13 +1323,13 @@ fn menuRow(menu: Menu, i: usize) MenuRow {
             const device = state.devices.items[i];
             // One track per device: those already added are checked and can't be chosen.
             const added = for (state.sources.items) |src| {
-                if (src.kind == kind and src.device != null and std.mem.eql(u8, src.device.?.id, device.id)) break true;
+                if (src.kind == kind and std.mem.eql(u8, src.device.id, device.id)) break true;
             } else false;
             return .{
                 .item = if (added) null else .{ .device = i },
                 .text = .{ .static = device.name },
                 .icon = device.icon(kind),
-                .note = if (device.default) "Default" else null,
+                .note = if (device.default) kind.defaultNote() else null,
                 .checked = added,
             };
         },
@@ -1663,7 +1636,7 @@ fn averageRate() ?f64 {
     for (state.sources.items) |src| switch (src.status) {
         .live => |live| switch (live) {
             .audio => |a| {
-                const device_bits = if (src.device) |d| if (d.format) |f| f.bits else null else null;
+                const device_bits = if (src.device.format) |f| f.bits else null;
                 const bits: f64 = @floatFromInt(@min(device_bits orelse a.format.bits, 24));
                 bps += @as(f64, @floatFromInt(a.format.rate)) * @as(f64, @floatFromInt(a.format.channels)) * bits / 8 * typical_flac_ratio;
             },
@@ -1764,7 +1737,7 @@ fn paintAddGroup(p: anytype, s: Scale, left: i32, top: i32, right: i32) void {
     const active: ?SourceKind = switch (hot()) {
         .add => |kind| kind,
         else => if (state.menu) |m| switch (m) {
-            .devices, .todo => |kind| kind,
+            .devices => |kind| kind,
             .more, .track => null,
         } else null,
     };
@@ -2167,7 +2140,7 @@ pub fn paintMenu(p: anytype, width: i32, dpi: u32) void {
         .track => |id| if (findSource(id)) |src| {
             state.track_menu_frames = src.frameCounts();
         },
-        .devices, .todo, .more => {},
+        .devices, .more => {},
     }
     const hot_item = menuHot();
     const row_h = s.px(menu_row_px);
@@ -2216,14 +2189,14 @@ const menu_text_right_px = 16;
 fn menuCheckWidth(menu: Menu, s: Scale) i32 {
     return switch (menu) {
         .devices, .more => s.px(menu_check_px),
-        .todo, .track => 0,
+        .track => 0,
     };
 }
 
 /// Text lines up with text after an icon, even in rows without one.
 fn menuTextLeft(menu: Menu, s: Scale) i32 {
     return menuCheckWidth(menu, s) + switch (menu) {
-        .todo, .devices, .track => s.px(menu_icon_px),
+        .devices, .track => s.px(menu_icon_px),
         .more => 0,
     };
 }
@@ -2451,7 +2424,7 @@ test "adding a device: listed in order, each added once, the list freed with the
     try std.testing.expectEqual(0, listedDevices().len);
     try std.testing.expectEqual(1, sources().len);
     try std.testing.expectEqualStrings("alpha", sources()[0].name());
-    try std.testing.expectEqualStrings("id:alpha", sources()[0].device.?.id);
+    try std.testing.expectEqualStrings("id:alpha", sources()[0].device.id);
 
     // Listed again: the one already added is checked and can't be chosen again.
     testPaint(&p);
@@ -2497,7 +2470,7 @@ test "a webcam is added from its devices menu, like a microphone" {
     try std.testing.expectEqual(0, listedDevices().len);
     try std.testing.expectEqual(1, sources().len);
     try std.testing.expectEqual(SourceKind.webcam, sources()[0].kind);
-    try std.testing.expectEqualStrings("id:Front Camera", sources()[0].device.?.id);
+    try std.testing.expectEqualStrings("id:Front Camera", sources()[0].device.id);
 
     // Live, its menu says what it captures and what encodes it, and where.
     var live: SourceStatus.VideoLive = .{ .format = .{ .width = 1920, .height = 1080, .fps_num = 30000, .fps_den = 1001 }, .bitrate = 6_300_000, .path = .gpu, .camera_converted = true };
@@ -2557,21 +2530,26 @@ test "a webcam is added from its devices menu, like a microphone" {
     try std.testing.expect(!testClickMenuRow(0));
 }
 
-test "a kind not recordable yet says so instead of adding" {
+test "a screen is added from its devices menu, which says the main one" {
     init(std.testing.allocator);
     defer deinit();
     var p: TestPainter = .{};
     testPaint(&p);
-    for ([_]SourceKind{.screen}) |kind| {
-        testClick(state.add_buttons[@intFromEnum(kind)]);
-        try std.testing.expectEqual(Menu{ .todo = kind }, openMenu().?);
-        try std.testing.expectEqual(null, takeDeviceListRequest());
-        testPaintMenu(&p);
-        try p.expectText(kind.todo().?);
-        try std.testing.expect(!testClickMenuRow(0));
-        _ = closeMenu();
-    }
-    try std.testing.expectEqual(0, sources().len);
+    testClick(state.add_buttons[@intFromEnum(SourceKind.screen)]);
+    try std.testing.expectEqual(SourceKind.screen, takeDeviceListRequest().?);
+    // Two of the same monitor: the tag is what tells them apart.
+    addDevice(try testDevice("Monitor", null));
+    var main = try testDevice("Monitor", null);
+    main.default = true;
+    addDevice(main);
+    testPaintMenu(&p);
+    try p.expectText("Main");
+    try std.testing.expectEqual(null, menuRow(state.menu.?, 0).note);
+    try std.testing.expectEqual(Icon.screen, menuRow(state.menu.?, 1).icon.?);
+    try std.testing.expect(testClickMenuRow(1));
+    try std.testing.expectEqual(1, sources().len);
+    try std.testing.expectEqual(SourceKind.screen, sources()[0].kind);
+    try std.testing.expect(sources()[0].device.default);
 }
 
 test "a track's rows depend on its kind, never its state" {
@@ -2586,7 +2564,7 @@ test "a track's rows depend on its kind, never its state" {
             .screen => &.{ .name, .captured_as, .encoder, .gpu, .bitrate, .frames, .buffer, .remove },
         };
         for (statuses) |status| for (buffers) |buffer| {
-            const src: Source = .{ .kind = kind, .id = 1, .device = null, .status = status, .buffer = buffer, .clips_cleared = 3 };
+            const src: Source = .{ .kind = kind, .id = 1, .device = .{ .name = "", .id = "", .format = null }, .status = status, .buffer = buffer, .clips_cleared = 3 };
             try std.testing.expectEqualSlices(TrackRow, want, trackRows(&src, &buf));
         };
     }
@@ -2667,7 +2645,7 @@ test "the clip badge counts to 99" {
     defer deinit();
     var p: TestPainter = .{};
     var meter: Meter = .{};
-    addSource(.microphone, null);
+    addSource(.microphone, try testDevice("Mic", null));
     setSourceMeter(sources()[0].id, &meter);
     // No clips, no badge.
     testPaint(&p);
@@ -2694,7 +2672,7 @@ test "collapsed: only the top bar shows and can be clicked" {
     init(std.testing.allocator);
     defer deinit();
     var p: TestPainter = .{};
-    addSource(.microphone, null);
+    addSource(.microphone, try testDevice("Mic", null));
     testPaint(&p);
     const track = testCenter(state.sources.items[0].track_button);
     testClick(state.collapse_button);
@@ -2853,7 +2831,7 @@ test "the status: how long the disk lasts at the tracks' rate" {
     try p.expectText("2.2 GB \u{00B7} 115.2 KB/s");
 
     // A device whose format isn't known: what's captured, up to the 24 bits FLAC stores.
-    state.sources.items[0].device.?.format = null;
+    state.sources.items[0].device.format = null;
     testPaint(&p);
     try p.expectText("2.2 GB \u{00B7} 172.8 KB/s");
 
@@ -2880,7 +2858,7 @@ test "the timeline's time" {
     init(std.testing.allocator);
     defer deinit();
     var p: TestPainter = .{};
-    addSource(.microphone, null);
+    addSource(.microphone, try testDevice("Mic", null));
     testPaint(&p);
     try p.expectText("0:00");
     setRecordingElapsed(65_999);
@@ -2897,7 +2875,7 @@ test "a frame is painted only when it would look different" {
     var p: TestPainter = .{};
     try std.testing.expect(!animating());
     var meter: Meter = .{};
-    addSource(.microphone, null);
+    addSource(.microphone, try testDevice("Mic", null));
     const id = sources()[0].id;
     setSourceMeter(id, &meter);
     // Starting: nothing moves yet.

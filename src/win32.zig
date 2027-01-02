@@ -868,7 +868,12 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
         wasapi.status_msg => {
             const id: u32 = @intCast(wparam);
             // Gone if its source was removed after it posted.
-            for (w.captures.items) |c| if (c.id() == id) {
+            for (w.captures.items, 0..) |c, i| if (c.id() == id) {
+                if (c == .video and c.video.screenResized()) {
+                    restartCapture(w, i);
+                    win32.invalidateHwnd(hwnd);
+                    return 0;
+                }
                 const status = c.sourceStatus();
                 bb.setSourceStatus(id, status);
                 if (w.recording != null) switch (status) {
@@ -892,7 +897,9 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wparam: win32.WPARAM, lparam: win32.LPARA
             const f = r.failure(wparam);
             // As much as fits where it's shown.
             const message: bb.Message = .init("{f}", .{f});
-            const shown = if (f.id != 0) bb.setSourceRecordError(f.id, message) else blk: {
+            const shown = if (f.id != 0)
+                if (r.sourceOf(f.id)) |source_id| bb.setSourceRecordError(source_id, message) else false
+            else blk: {
                 // If it stops, the recording can't go on.
                 if (f.stops) bb.recordingFailed(message) else bb.setProblem(message);
                 break :blk true;
@@ -1127,7 +1134,7 @@ fn startRecording(w: *Window) void {
     }
 }
 
-/// A source's capture: audio (WASAPI) or a webcam (Media Foundation). Both post
+/// A source's capture: audio (WASAPI), or video (a webcam or a screen). Both post
 /// wasapi.status_msg and give a recorder what they capture.
 const Capture = union(enum) {
     audio: *wasapi.Capture,
@@ -1178,7 +1185,7 @@ fn startTrack(w: *Window, c: Capture) void {
     const media: record.TrackInfo.Media = switch (c) {
         .audio => |a| .{ .audio = .{
             .input = a.input,
-            .device_format = if (src.device) |d| d.format else null,
+            .device_format = src.device.format,
             .raw = a.raw,
         } },
         // Failed since it was seen live: no track.
@@ -1186,12 +1193,14 @@ fn startTrack(w: *Window, c: Capture) void {
     };
     const tw = r.addTrack(c.id(), .{
         .media = media,
-        .device_id = if (src.device) |d| d.id else "",
+        .device_id = src.device.id,
         .device_name = src.name(),
         .novideo = switch (c) {
             .audio => &.{},
             .video => |v| v.noVideo(),
         },
+        .color = if (src.kind == .screen) .bt709 else .unknown,
+        .video_source = if (src.kind == .screen) .screen else .webcam,
     }) orelse return;
     switch (c) {
         .audio => |a| a.attachRecorder(tw),
@@ -1247,6 +1256,17 @@ fn startRemoving(w: *Window, c: *video.Capture) void {
     requestStop(.{ .video = c });
     w.removing.append(global.gpa, .{ .capture = c, .deadline = video.Capture.drainDeadline() }) catch @panic("out of memory");
     if (0 == win32.SetTimer(w.hwnd, removing_timer_id, removing_check_ms, null)) win32.panicWin32("SetTimer(removing)", win32.GetLastError());
+}
+
+/// Replaces a capture whose screen changed its resolution. Recording, its track goes on in another
+/// file, or in the one it had at this resolution (see record.Recording.addTrack).
+fn restartCapture(w: *Window, index: usize) void {
+    const c = w.captures.swapRemove(index);
+    const status = c.sourceStatus();
+    stopTrack(c, .{ .failed = status.failed });
+    startRemoving(w, c.video);
+    bb.setSourceStatus(c.id(), .starting);
+    syncCaptures(w);
 }
 
 /// Moves each removed webcam on a step, if it's ready to (see Removing).
@@ -1318,22 +1338,20 @@ fn syncCaptures(w: *Window) void {
         switch (s.kind) {
             .microphone, .system_audio => {
                 const endpoint: wasapi.Endpoint = if (s.kind == .microphone) .microphone else .output;
-                const c = wasapi.Capture.create(global.gpa, s.id, endpoint, s.device.?.id, w.hwnd);
+                const c = wasapi.Capture.create(global.gpa, s.id, endpoint, s.device.id, w.hwnd);
                 w.captures.appendAssumeCapacity(.{ .audio = c });
                 bb.setSourceMeter(s.id, &c.meter);
             },
-            .webcam => {
-                const c = video.Capture.create(global.gpa, s.id, .{
-                    .webcam = std.unicode.wtf8ToWtf16LeAllocZ(global.gpa, s.device.?.id) catch |e| switch (e) {
-                        error.OutOfMemory => @panic("out of memory"),
-                        error.InvalidWtf8 => unreachable, // webcam.listDevices made it from UTF-16
-                    },
-                }, w.hwnd);
+            .webcam, .screen => {
+                const device_id = std.unicode.wtf8ToWtf16LeAllocZ(global.gpa, s.device.id) catch |e| switch (e) {
+                    error.OutOfMemory => @panic("out of memory"),
+                    error.InvalidWtf8 => unreachable, // made from UTF-16 when it was listed
+                };
+                const c = video.Capture.create(global.gpa, s.id, if (s.kind == .webcam) .{ .webcam = device_id } else .{ .screen = device_id }, w.hwnd);
                 w.captures.appendAssumeCapacity(.{ .video = c });
                 // The capture outlives the source (it's removed after, see Removing).
                 bb.setSourceVideoCounts(s.id, &c.counts);
             },
-            .screen => unreachable, // can't be added yet, see bb.SourceKind.todo
         }
     }
 }
@@ -1415,8 +1433,7 @@ fn syncMenu(w: *Window) void {
             .microphone => .microphone,
             .system_audio => .output,
             // No levels to show.
-            .webcam => null,
-            .screen => unreachable, // no devices yet, see bb.SourceKind.hasDevice
+            .webcam, .screen => null,
         };
         if (endpoint) |e| {
             const m = wasapi.DeviceMeters.start(global.gpa, e, bb.listedDevices());
@@ -1606,6 +1623,33 @@ fn beforeShowDialog(hwnd: win32.HWND) void {
     applyCaptureExclusion(hwnd);
 }
 
+/// For bb's devices menu.
+fn addScreens(problems: *video.ProblemLog) void {
+    var p: video.Problem = undefined;
+    var it = screen.Monitor.Iterator.init(&p) catch |err| switch (err) {
+        error.Failed => return problems.add(p),
+    };
+    defer it.deinit();
+    while (it.next(&p) catch |err| switch (err) {
+        error.Failed => return problems.add(p),
+    }) |monitor| {
+        const details = monitor.details(global.gpa, &p) catch |err| switch (err) {
+            error.Failed => {
+                problems.add(p);
+                continue;
+            },
+        };
+        // A laptop's own may have no name.
+        const name = if (details.name().len > 0) details.name() else win32.L("Screen");
+        bb.addDevice(.{
+            .name = std.unicode.wtf16LeToWtf8Alloc(global.gpa, name) catch @panic("out of memory"),
+            .id = std.unicode.wtf16LeToWtf8Alloc(global.gpa, monitor.id()) catch @panic("out of memory"),
+            .format = null,
+            .default = monitor.main,
+        });
+    }
+}
+
 /// Applies bb's window state (quit, device lists, menu, captures, minimize, always on top,
 /// capture exclusion, collapsed) when it's changed, and repaints. Call after any bb input that changed something.
 fn syncWindow(w: *Window) void {
@@ -1632,13 +1676,13 @@ fn syncWindow(w: *Window) void {
             .microphone => .{ "Couldn't list microphones", "Couldn't list all microphones" },
             .system_audio => .{ "Couldn't list outputs", "Couldn't list all outputs" },
             .webcam => .{ "Couldn't list webcams", "Couldn't list all webcams" },
-            .screen => unreachable, // no devices yet, see bb.SourceKind.hasDevice
+            .screen => .{ "Couldn't list screens", "Couldn't list all screens" },
         };
         switch (kind) {
             .microphone => wasapi.listDevices(global.gpa, .microphone, &problems),
             .system_audio => wasapi.listDevices(global.gpa, .output, &problems),
             .webcam => webcam.listDevices(global.gpa, &problems),
-            .screen => unreachable,
+            .screen => addScreens(&problems),
         }
         if (problems.fixed.end > 0) {
             const some = bb.listedDevices().len > 0;
@@ -2477,7 +2521,7 @@ fn expectOk(hr: win32.HRESULT) !void {
 test {
     _ = bb;
     _ = record;
-    _ = @import("screen.zig");
+    _ = screen;
     _ = @import("flac.zig");
     _ = @import("journal.zig");
     _ = @import("maxstring.zig");
@@ -2495,6 +2539,7 @@ const wintrace = @import("wintrace");
 const dialog = @import("dialog");
 const bb = @import("bb.zig");
 const video = @import("video.zig");
+const screen = @import("screen.zig");
 const wasapi = @import("wasapi.zig");
 const webcam = @import("webcam.zig");
 const record = @import("record.zig");
