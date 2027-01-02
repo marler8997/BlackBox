@@ -6,73 +6,52 @@
 //! when it has one, and the journal gets the encoded frames. `probe` shows what a machine has
 //! for that.
 
-/// Lists the webcams for the devices menu, with bb.addDevice. Their ids are their symbolic
-/// links, for video.Capture.create.
-pub fn listDevices(gpa: std.mem.Allocator, problems: *video.ProblemLog) void {
-    var p: video.Problem = undefined;
-    video.mfStartup(&p) catch |err| switch (err) {
-        error.Failed => return problems.add(p),
+/// A webcam, until its iterator's deinit.
+pub const Device = struct {
+    attrs: *win32.IMFAttributes,
+
+    pub const Iterator = struct {
+        devices: video.Activates,
+        index: usize = 0,
+
+        pub fn init(p: *video.Problem) error{Failed}!Iterator {
+            try video.mfStartup(p);
+            errdefer video.mfShutdown();
+            return .{ .devices = try enumDevices(p) };
+        }
+
+        pub fn deinit(it: *Iterator) void {
+            it.devices.deinit();
+            video.mfShutdown();
+            it.* = undefined;
+        }
+
+        pub fn next(it: *Iterator) ?Device {
+            if (it.index == it.devices.items.len) return null;
+            defer it.index += 1;
+            return .{ .attrs = &it.devices.items[it.index].IMFAttributes };
+        }
     };
-    defer video.mfShutdown();
-    var devices: video.Activates = enumDevices(&p) catch |err| switch (err) {
-        error.Failed => return problems.add(p),
+
+    /// Windows' strings.
+    pub const Details = struct {
+        name: [:0]u16,
+        /// Its symbolic link, for video.Capture.create.
+        id: [:0]u16,
+
+        pub fn deinit(d: *Details) void {
+            win32.CoTaskMemFree(d.name.ptr);
+            win32.CoTaskMemFree(d.id.ptr);
+            d.* = undefined;
+        }
     };
-    defer devices.deinit();
-    addDevices(gpa, devices.items, problems);
-}
 
-fn addDevices(gpa: std.mem.Allocator, activates: []const *win32.IMFActivate, problems: *video.ProblemLog) void {
-    for (activates) |activate| {
-        var p: video.Problem = undefined;
-        const device = readDevice(gpa, &activate.IMFAttributes, &p) catch |err| switch (err) {
-            error.Failed => {
-                problems.add(p);
-                continue;
-            },
-        };
-        bb.addDevice(device);
+    pub fn details(d: Device, p: *video.Problem) error{Failed}!Details {
+        const name = try allocatedString(d.attrs, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, p, "Reading a webcam's name");
+        errdefer win32.CoTaskMemFree(name.ptr);
+        return .{ .name = name, .id = try allocatedString(d.attrs, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, p, "Reading a webcam's id") };
     }
-}
-
-test "webcams that can't be read are reported, and the others are listed" {
-    const gpa = std.testing.allocator;
-    bb.init(gpa);
-    defer bb.deinit();
-    var attrs: [3]*win32.IMFAttributes = undefined;
-    for (&attrs) |*a| {
-        const hr = win32.MFCreateAttributes(@ptrCast(a), 2);
-        if (hr.failed) win32.panicHresult("MFCreateAttributes", hr);
-    }
-    defer for (attrs) |a| {
-        _ = a.IUnknown.Release();
-    };
-    for ([_]struct { usize, *const win32.Guid, [:0]const u16 }{
-        .{ 1, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, win32.L("Front Camera") },
-        .{ 1, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, win32.L("front") },
-        .{ 2, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, win32.L("Broken Camera") },
-    }) |set| {
-        const hr = attrs[set[0]].SetString(set[1], set[2]);
-        if (hr.failed) win32.panicHresult("IMFAttributes.SetString", hr);
-    }
-
-    var buf: [1024]u8 = undefined;
-    var problems: video.ProblemLog = .{ .fixed = .fixed(&buf) };
-    // IMFActivate starts with IMFAttributes, the only part of it that's used.
-    addDevices(gpa, @ptrCast(&attrs), &problems);
-    try std.testing.expectEqual(1, bb.listedDevices().len);
-    try std.testing.expectEqualStrings("Front Camera", bb.listedDevices()[0].name);
-    try std.testing.expectEqualStrings("front", bb.listedDevices()[0].id);
-    try std.testing.expect(std.mem.startsWith(u8, problems.fixed.buffered(), "Reading a webcam's name failed, error 0xC00D36E6"));
-    try std.testing.expect(std.mem.find(u8, problems.fixed.buffered(), "\r\n\r\nReading a webcam's id failed, error 0xC00D36E6") != null);
-}
-
-/// The caller owns its strings.
-fn readDevice(gpa: std.mem.Allocator, attrs: *win32.IMFAttributes, p: *video.Problem) error{Failed}!bb.Device {
-    const name = try allocAttrString(gpa, attrs, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, p, "Reading a webcam's name");
-    errdefer gpa.free(name);
-    const id = try allocAttrString(gpa, attrs, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, p, "Reading a webcam's id");
-    return .{ .name = name, .id = id, .format = null };
-}
+};
 
 /// The webcams, as Media Foundation lists them.
 fn enumDevices(p: *video.Problem) error{Failed}!video.Activates {
@@ -87,12 +66,12 @@ fn enumDevices(p: *video.Problem) error{Failed}!video.Activates {
     return .{ .items = if (array) |a| a[0..count] else &.{} };
 }
 
-fn allocAttrString(gpa: std.mem.Allocator, attrs: *win32.IMFAttributes, key: *const win32.Guid, p: *video.Problem, what: []const u8) error{Failed}![]const u8 {
-    var wide: ?[*:0]u16 = null;
+/// Free it with CoTaskMemFree.
+fn allocatedString(attrs: *win32.IMFAttributes, key: *const win32.Guid, p: *video.Problem, what: []const u8) error{Failed}![:0]u16 {
+    var string: ?[*:0]u16 = null;
     var len: u32 = 0;
-    try video.check(p, attrs.GetAllocatedString(key, &wide, &len), what);
-    defer win32.CoTaskMemFree(wide);
-    return std.unicode.wtf16LeToWtf8Alloc(gpa, wide.?[0..len]) catch @panic("out of memory");
+    try video.check(p, attrs.GetAllocatedString(key, &string, &len), what);
+    return string.?[0..len :0];
 }
 
 /// A live webcam that sends nothing for this long has stopped. As long as an audio
@@ -692,13 +671,15 @@ test "a webcam's capture starts, and stops at once" {
     defer video.mfShutdown();
     // The first webcam, if there is one.
     var p: video.Problem = undefined;
-    var devices: video.Activates = try enumDevices(&p);
-    defer devices.deinit();
-    if (devices.items.len == 0) return error.SkipZigTest;
+    var it: Device.Iterator = try .init(&p);
+    defer it.deinit();
+    const device = it.next() orelse return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    const id = try allocAttrString(gpa, &devices.items[0].IMFAttributes, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &p, "Reading a webcam's id");
-    defer gpa.free(id);
-    const link = try std.unicode.wtf8ToWtf16LeAllocZ(gpa, id);
+    const link = link: {
+        var details = try device.details(&p);
+        defer details.deinit();
+        break :link try gpa.dupeSentinel(u16, details.id, 0);
+    };
     // Somewhere for its status messages.
     const hwnd = win32.CreateWindowExW(.{}, win32.L("Message"), null, .{}, 0, 0, 0, 0, win32.HWND_MESSAGE, null, null, null) orelse
         win32.panicWin32("CreateWindowEx(message-only)", win32.GetLastError());

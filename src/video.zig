@@ -1239,7 +1239,7 @@ pub const Capture = struct {
     novideo: []u8 = &.{},
 
     pub const Source = union(enum) {
-        /// Its symbolic link, from webcam.listDevices. Owned by the capture.
+        /// Its symbolic link, from webcam.Device.details. Owned by the capture.
         webcam: [:0]const u16,
         /// Its id, from screen.Monitor. Owned by the capture.
         screen: [:0]const u16,
@@ -1448,7 +1448,6 @@ fn signaled(event: win32.HANDLE) bool {
     };
 }
 
-/// A Win32 event, manual-reset or auto-reset, not set.
 /// Asks an async encoder for its next event, to be woken by it. One at a time. Counted, and so
 /// on the heap: a request can't be cancelled, so the encoder may let go of it after we do.
 const EventRequest = struct {
@@ -1580,6 +1579,7 @@ fn unlockWorkQueue(queue: u32) void {
     if (hr.failed) win32.panicHresult("MFUnlockWorkQueue", hr);
 }
 
+/// A Win32 event, manual-reset or auto-reset, not set.
 pub fn createEvent(manual_reset: bool) win32.HANDLE {
     return win32.CreateEventW(null, @intFromBool(manual_reset), 0, null) orelse win32.panicWin32("CreateEvent", win32.GetLastError());
 }

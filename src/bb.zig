@@ -771,8 +771,8 @@ pub fn takeDeviceListRequest() ?SourceKind {
     return state.device_list_requested;
 }
 
-/// Takes ownership of `device`. The list stays sorted (see Device.before), however the
-/// platform orders them.
+/// Takes ownership of `device`, whose strings are allocated with init's allocator. The list
+/// stays sorted (see Device.before), however the platform orders them.
 pub fn addDevice(device: Device) void {
     const at = for (state.devices.items, 0..) |*d, i| {
         if (device.before(d)) break i;

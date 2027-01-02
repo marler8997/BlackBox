@@ -655,7 +655,7 @@ pub fn main() void {
     record.global_gpa = global.gpa;
     defer if (builtin.mode == .debug) checkLeaks(&debug_allocator, "memory leaked");
 
-    // For listing audio devices (wasapi.listDevices). Capture threads initialize their own.
+    // For listing audio devices (wasapi.Device.Iterator). Capture threads initialize their own.
     {
         const hr = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED);
         if (hr.failed) win32.panicHresult("CoInitializeEx", hr);
@@ -1620,31 +1620,76 @@ fn beforeShowDialog(hwnd: win32.HWND) void {
     applyCaptureExclusion(hwnd);
 }
 
-/// For bb's devices menu.
-fn addScreens(problems: *video.ProblemLog) void {
-    var p: video.Problem = undefined;
-    var it = screen.Monitor.Iterator.init(&p) catch |err| switch (err) {
-        error.Failed => return problems.add(p),
-    };
-    defer it.deinit();
-    while (it.next(&p) catch |err| switch (err) {
-        error.Failed => return problems.add(p),
-    }) |monitor| {
-        const details = monitor.details(global.gpa, &p) catch |err| switch (err) {
+/// For bb's devices menu. A device that can't be read goes in `problems`, and the others are
+/// still listed.
+fn listDevices(kind: bb.SourceKind, problems: *video.ProblemLog, p: *video.Problem) error{Failed}!void {
+    switch (kind) {
+        .microphone, .system_audio => {
+            var it: wasapi.Device.Iterator = try .init(if (kind == .microphone) .microphone else .output, p);
+            defer it.deinit();
+            try addAudioDevices(&it, problems, p);
+        },
+        .webcam => {
+            var it: webcam.Device.Iterator = try .init(p);
+            defer it.deinit();
+            addWebcams(&it, problems, p);
+        },
+        .screen => {
+            var it: screen.Monitor.Iterator = try .init(p);
+            defer it.deinit();
+            try addScreens(&it, problems, p);
+        },
+    }
+}
+
+fn addAudioDevices(it: *wasapi.Device.Iterator, problems: *video.ProblemLog, p: *video.Problem) error{Failed}!void {
+    while (try it.next(p)) |device| {
+        var details = device.details(p) catch |err| switch (err) {
             error.Failed => {
-                problems.add(p);
+                problems.add(p.*);
+                continue;
+            },
+        };
+        defer details.deinit();
+        bb.addDevice(.{
+            .name = allocUtf8(details.name()),
+            .id = allocUtf8(details.id),
+            .format = details.format,
+            .form = details.form,
+            .default = details.default,
+        });
+    }
+}
+
+fn addWebcams(it: *webcam.Device.Iterator, problems: *video.ProblemLog, p: *video.Problem) void {
+    while (it.next()) |device| {
+        var details = device.details(p) catch |err| switch (err) {
+            error.Failed => {
+                problems.add(p.*);
+                continue;
+            },
+        };
+        defer details.deinit();
+        bb.addDevice(.{ .name = allocUtf8(details.name), .id = allocUtf8(details.id), .format = null });
+    }
+}
+
+fn addScreens(it: *screen.Monitor.Iterator, problems: *video.ProblemLog, p: *video.Problem) error{Failed}!void {
+    while (try it.next(p)) |monitor| {
+        const details = monitor.details(global.gpa, p) catch |err| switch (err) {
+            error.Failed => {
+                problems.add(p.*);
                 continue;
             },
         };
         // A laptop's own may have no name.
         const name = if (details.name().len > 0) details.name() else win32.L("Screen");
-        bb.addDevice(.{
-            .name = std.unicode.wtf16LeToWtf8Alloc(global.gpa, name) catch @panic("out of memory"),
-            .id = std.unicode.wtf16LeToWtf8Alloc(global.gpa, monitor.id()) catch @panic("out of memory"),
-            .format = null,
-            .default = monitor.main,
-        });
+        bb.addDevice(.{ .name = allocUtf8(name), .id = allocUtf8(monitor.id()), .format = null, .default = monitor.main });
     }
+}
+
+fn allocUtf8(wide: []const u16) []const u8 {
+    return std.unicode.wtf16LeToWtf8Alloc(global.gpa, wide) catch @panic("out of memory");
 }
 
 /// Applies bb's window state (quit, device lists, menu, captures, minimize, always on top,
@@ -1675,12 +1720,10 @@ fn syncWindow(w: *Window) void {
             .webcam => .{ "Couldn't list webcams", "Couldn't list all webcams" },
             .screen => .{ "Couldn't list screens", "Couldn't list all screens" },
         };
-        switch (kind) {
-            .microphone => wasapi.listDevices(global.gpa, .microphone, &problems),
-            .system_audio => wasapi.listDevices(global.gpa, .output, &problems),
-            .webcam => webcam.listDevices(global.gpa, &problems),
-            .screen => addScreens(&problems),
-        }
+        var p: video.Problem = undefined;
+        listDevices(kind, &problems, &p) catch |err| switch (err) {
+            error.Failed => problems.add(p),
+        };
         if (problems.fixed.end > 0) {
             const some = bb.listedDevices().len > 0;
             // Not a menu saying there are none.
@@ -2440,6 +2483,102 @@ test "a crash says when its report couldn't be written, and how to finish the re
         \\blackbox recover "C:\rec\first one"
         \\blackbox recover "C:\rec\second one"
     , .{win32.ERROR_ACCESS_DENIED}), "{f}", .{note});
+}
+
+test "webcams that can't be read are reported, and the others are listed" {
+    global.gpa = std.testing.allocator;
+    bb.init(global.gpa);
+    defer bb.deinit();
+    var attrs: [3]*win32.IMFAttributes = undefined;
+    for (&attrs) |*a| {
+        const hr = win32.MFCreateAttributes(@ptrCast(a), 2);
+        if (hr.failed) win32.panicHresult("MFCreateAttributes", hr);
+    }
+    defer for (attrs) |a| {
+        _ = a.IUnknown.Release();
+    };
+    for ([_]struct { usize, *const win32.Guid, [:0]const u16 }{
+        .{ 1, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, win32.L("Front Camera") },
+        .{ 1, &win32.MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, win32.L("front") },
+        .{ 2, &win32.MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, win32.L("Broken Camera") },
+    }) |set| {
+        const hr = attrs[set[0]].SetString(set[1], set[2]);
+        if (hr.failed) win32.panicHresult("IMFAttributes.SetString", hr);
+    }
+
+    var buf: [1024]u8 = undefined;
+    var problems: video.ProblemLog = .{ .fixed = .fixed(&buf) };
+    var p: video.Problem = undefined;
+    // IMFActivate starts with IMFAttributes, the only part of it that's used.
+    var it: webcam.Device.Iterator = .{ .devices = .{ .items = @ptrCast(&attrs) } };
+    addWebcams(&it, &problems, &p);
+    try std.testing.expectEqual(1, bb.listedDevices().len);
+    try std.testing.expectEqualStrings("Front Camera", bb.listedDevices()[0].name);
+    try std.testing.expectEqualStrings("front", bb.listedDevices()[0].id);
+    try std.testing.expect(std.mem.startsWith(u8, problems.fixed.buffered(), "Reading a webcam's name failed, error 0xC00D36E6"));
+    try std.testing.expect(std.mem.find(u8, problems.fixed.buffered(), "\r\n\r\nReading a webcam's id failed, error 0xC00D36E6") != null);
+}
+
+test "audio devices that can't be read are reported, and the others are listed" {
+    // Two devices: the first is gone, the second has an id and no properties.
+    const Fake = struct {
+        const collection: win32.IMMDeviceCollection = .{ .vtable = &.{
+            .base = unknown,
+            .GetCount = undefined,
+            .Item = item,
+        } };
+        const devices = [_]win32.IMMDevice{
+            .{ .vtable = &.{ .base = unknown, .Activate = undefined, .OpenPropertyStore = undefined, .GetId = goneId, .GetState = undefined } },
+            .{ .vtable = &.{ .base = unknown, .Activate = undefined, .OpenPropertyStore = openProps, .GetId = getId, .GetState = undefined } },
+        };
+        const props: win32.IPropertyStore = .{ .vtable = &.{
+            .base = unknown,
+            .GetCount = undefined,
+            .GetAt = undefined,
+            .GetValue = getValue,
+            .SetValue = undefined,
+            .Commit = undefined,
+        } };
+        const unknown: win32.IUnknown.VTable = .{ .QueryInterface = undefined, .AddRef = undefined, .Release = release };
+
+        fn release(_: *const win32.IUnknown) callconv(.winapi) u32 {
+            return 1;
+        }
+        fn item(_: *const win32.IMMDeviceCollection, i: u32, out: ?*?*win32.IMMDevice) callconv(.winapi) win32.HRESULT {
+            out.?.* = @constCast(&devices[i]);
+            return win32.S_OK;
+        }
+        fn goneId(_: *const win32.IMMDevice, _: ?*?[*:0]u16) callconv(.winapi) win32.HRESULT {
+            return win32.AUDCLNT_E_DEVICE_INVALIDATED;
+        }
+        fn getId(_: *const win32.IMMDevice, out: ?*?[*:0]u16) callconv(.winapi) win32.HRESULT {
+            const id = win32.L("mic");
+            const copy: [*:0]u16 = @ptrCast(@alignCast(win32.CoTaskMemAlloc((id.len + 1) * 2).?));
+            @memcpy(copy[0 .. id.len + 1], id[0 .. id.len + 1]);
+            out.?.* = copy;
+            return win32.S_OK;
+        }
+        fn openProps(_: *const win32.IMMDevice, _: win32.STGM, out: ?*?*win32.IPropertyStore) callconv(.winapi) win32.HRESULT {
+            out.?.* = @constCast(&props);
+            return win32.S_OK;
+        }
+        fn getValue(_: *const win32.IPropertyStore, _: ?*const win32.PROPERTYKEY, _: ?*win32.PROPVARIANT) callconv(.winapi) win32.HRESULT {
+            return win32.S_OK;
+        }
+    };
+    global.gpa = std.testing.allocator;
+    bb.init(global.gpa);
+    defer bb.deinit();
+    var buf: [1024]u8 = undefined;
+    var problems: video.ProblemLog = .{ .fixed = .fixed(&buf) };
+    var p: video.Problem = undefined;
+    var it: wasapi.Device.Iterator = .{ .collection = @constCast(&Fake.collection), .default_id = null, .count = Fake.devices.len };
+    defer it.deinit();
+    try addAudioDevices(&it, &problems, &p);
+    try std.testing.expectEqual(1, bb.listedDevices().len);
+    try std.testing.expectEqualStrings("Unknown", bb.listedDevices()[0].name);
+    try std.testing.expectEqualStrings("mic", bb.listedDevices()[0].id);
+    try std.testing.expectEqualStrings("Reading an audio device's id failed, error 0x88890004", problems.fixed.buffered());
 }
 
 test "drawing starts over when the GPU is lost" {
