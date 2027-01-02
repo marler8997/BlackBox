@@ -218,7 +218,7 @@ pub fn capture(c: *video.Capture, id: []const u16, p: *Problem) error{Failed}!vo
     const refresh = (try monitor.details(c.gpa, p)).refresh;
     var maybe_gpu: ?video.Gpu = null;
     defer if (maybe_gpu) |*g| g.deinit();
-    var encoder: video.Encoder = try .create(monitor.gpu, &maybe_gpu, p);
+    var encoder: video.Encoder = try .create(c.gpa, monitor.gpu, &maybe_gpu, p);
     defer encoder.destroy();
     const gpu = if (maybe_gpu) |*g| g else {
         p.* = .no_gpu_encoder;

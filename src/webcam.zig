@@ -114,7 +114,7 @@ const first_frame_ms = 10_000;
 pub fn capture(c: *video.Capture, symbolic_link: [:0]const u16, p: *video.Problem) error{Failed}!void {
     var gpu: ?video.Gpu = null;
     defer if (gpu) |*g| g.deinit();
-    var encoder: video.Encoder = try .create(null, &gpu, p);
+    var encoder: video.Encoder = try .create(c.gpa, null, &gpu, p);
     defer encoder.destroy();
     const callback = ReaderCallback.create(c.gpa);
     defer callback.release();

@@ -493,8 +493,17 @@ const FrameClock = struct {
                 }
             }
             // Can't also wait on stop_event, so stopping takes up to a frame.
-            vblank.wait(c.hwnd);
-            switch (@intFromEnum(win32.WaitForSingleObject(c.stop_event, 0))) {
+            var timeout: u32 = 0;
+            vblank.wait(c.hwnd) catch |err| switch (err) {
+                // Nothing's lost but smoothness: this frame waits about as long as one lasts,
+                // and the next starts over.
+                error.Failed => {
+                    vblank.deinit();
+                    vblank = .{};
+                    timeout = 16;
+                },
+            };
+            switch (@intFromEnum(win32.WaitForSingleObject(c.stop_event, timeout))) {
                 0 => return,
                 @intFromEnum(win32.WAIT_TIMEOUT) => {},
                 else => win32.panicWin32("WaitForSingleObject", win32.GetLastError()),
@@ -520,19 +529,7 @@ const VBlank = struct {
         if (v.factory) |f| _ = f.IUnknown.Release();
     }
 
-    fn wait(v: *VBlank, hwnd: win32.HWND) void {
-        v.waitVBlank(hwnd) catch |err| switch (err) {
-            // Nothing's lost but smoothness: this frame waits about as long as one lasts, and
-            // the next starts over.
-            error.Failed => {
-                v.deinit();
-                v.* = .{};
-                win32.Sleep(16);
-            },
-        };
-    }
-
-    fn waitVBlank(v: *VBlank, hwnd: win32.HWND) error{Failed}!void {
+    fn wait(v: *VBlank, hwnd: win32.HWND) error{Failed}!void {
         const monitor = win32.MonitorFromWindow(hwnd, win32.MONITOR_DEFAULTTONEAREST) orelse return error.Failed;
         // Not current once monitors or adapters change.
         const current = if (v.factory) |f| f.IsCurrent() != 0 else false;
